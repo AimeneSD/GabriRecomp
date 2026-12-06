@@ -1,0 +1,1862 @@
+diff --git a/src/app/pipeline.c b/src/app/pipeline.c
+index d5cb313..f6bf9a7 100644
+--- a/src/app/pipeline.c
++++ b/src/app/pipeline.c
+@@ -1680,6 +1680,14 @@ static void cache_llvm_object(const LLVMChunkJob* job) {
+ static int emit_llvm_chunk_job(const void* data, void* user) {
+     const LLVMChunkJob* job = (const LLVMChunkJob*)data;
+     (void)user;
++    const char* skip_existing = getenv("DOLRECOMP_LLVM_SKIP_EXISTING");
++    if (skip_existing && !strcmp(skip_existing, "1")) {
++        FILE* existing = fopen(job->path, "rb");
++        if (existing) {
++            fclose(existing);
++            return 1;
++        }
++    }
+     if (reuse_llvm_object(job))
+         return 1;
+     char temp_path[1440];
+@@ -1714,6 +1722,9 @@ static int emit_llvm_chunk_job(const void* data, void* user) {
+     options.target_triple = getenv("DOLRECOMP_LLVM_TARGET");
+     options.target_profile = job->target_profile;
+     options.semantics = job->semantics;
++    const char* env_semantics = getenv("DOLRECOMP_LLVM_SEMANTICS");
++    if (env_semantics && !strcmp(env_semantics, "fast"))
++        options.semantics = DOLLLVM_SEMANTICS_FAST;
+     options.instrumentation = job->instrumentation;
+     options.native_abi_policy = job->native_abi_policy;
+     options.runtime = job->runtime;
+diff --git a/src/backend/llvm/abi_stats.cpp b/src/backend/llvm/abi_stats.cpp
+index 1563711..b54efc3 100644
+--- a/src/backend/llvm/abi_stats.cpp
++++ b/src/backend/llvm/abi_stats.cpp
+@@ -121,7 +121,7 @@ extern "C" void dolllvm_report_abi_stats(const DolLLVMFunctionRange *ranges,
+     return;
+   const llvm::Triple triple(targetTriple);
+   const bool coldEscapes =
+-      triple.isX86() || (triple.isAArch64() && !triple.isOSWindows());
++      (triple.isX86() || triple.isAArch64()) && !triple.isOSWindows();
+   const bool full = [] {
+     const char *mode = std::getenv("DOLRECOMP_LLVM_ABI_STATS");
+     return mode && !strcmp(mode, "full");
+diff --git a/src/backend/llvm/branch_targets.cpp b/src/backend/llvm/branch_targets.cpp
+index 0e130ef..09ef21e 100644
+--- a/src/backend/llvm/branch_targets.cpp
++++ b/src/backend/llvm/branch_targets.cpp
+@@ -4,6 +4,7 @@
+ #include <llvm/ADT/SmallVector.h>
+ #include <llvm/IR/BasicBlock.h>
+ #include <llvm/IR/Function.h>
++#include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Module.h>
+ #include <llvm/Support/Format.h>
+ #include <llvm/Support/raw_ostream.h>
+@@ -55,7 +56,7 @@ BasicBlock *FunctionEmitter::externalDestination(const DolIRTerminator &term,
+       (range->abi_flags & DOLLLVM_FUNCTION_ABI_NATIVE) != 0;
+   if (native_abi_ && !nativeTarget)
+     return nullptr;
+-  if (!native_abi_ && nativeTarget && cold_escapes_)
++  if (!native_abi_ && nativeTarget)
+     return nullptr;
+   if (nativeTarget) {
+     for (u32 state = 0; state < DOLIR_STATE_COUNT; state++) {
+@@ -169,50 +170,28 @@ BasicBlock *FunctionEmitter::externalDestination(const DolIRTerminator &term,
+       builder_.CreateStore(callDepth, guard_steps_);
+     if (!cyclesInResult)
+       reloadCallCounters();
++    Value *returnedPC = nullptr;
++    if (!cold_escapes_) {
++      returnedPC = nativeResultPC(nativeCall);
++      BasicBlock *escaped =
++          BasicBlock::Create(context_, "native_call_escaped", function_);
++      BasicBlock *continued =
++          BasicBlock::Create(context_, "native_call_continued", function_);
++      builder_.CreateCondBr(nativeResultContinues(nativeCall), continued,
++                            escaped);
++      builder_.SetInsertPoint(escaped);
++      returnFromBody();
++      builder_.SetInsertPoint(continued);
++    }
+     acceptNativeResult(nativeCall, range);
+     if (modern_runtime_)
+       retainModernPersistentDirty();
+-    if (cold_escapes_) {
+-      if (!term.linked) {
+-        if (native_abi_) {
+-          returnNative(return_pc_);
+-        } else {
+-          materialize(return_pc_);
+-          returnFromBody();
+-        }
+-        builder_.restoreIP(saved);
+-        return callBlock;
+-      }
+-      const u32 continuation = term.guest_pc + 4u;
+-      const bool local = continuation >= source_.guest_start &&
+-                         continuation < source_.guest_end &&
+-                         ((continuation - source_.guest_start) & 3u) == 0;
+-      const u32 continuationBlock =
+-          local ? (continuation - source_.guest_start) / 4u : 0u;
+-      if (!local || continuationBlock >= blocks_.size()) {
+-        sideExit(continuation);
+-      } else {
+-        builder_.CreateBr(blocks_[continuationBlock]);
+-      }
+-      builder_.restoreIP(saved);
+-      return callBlock;
+-    }
+-    Value *returnedPC = nativeResultPC(nativeCall);
+-    Value *continues = nativeResultContinues(nativeCall);
++    Value *nextPC = cold_escapes_ ? return_pc_ : returnedPC;
+     if (!term.linked) {
+       if (native_abi_) {
+-        BasicBlock *forward =
+-            BasicBlock::Create(context_, "tail_forward", function_);
+-        BasicBlock *stopped =
+-            BasicBlock::Create(context_, "tail_materialize", function_);
+-        builder_.CreateCondBr(continues, forward, stopped);
+-        builder_.SetInsertPoint(forward);
+-        returnNative(returnedPC);
+-        builder_.SetInsertPoint(stopped);
+-        materialize(returnedPC);
+-        returnFromBody();
++        returnNative(nextPC);
+       } else {
+-        materialize(returnedPC);
++        materialize(nextPC);
+         returnFromBody();
+       }
+       builder_.restoreIP(saved);
+@@ -224,13 +203,21 @@ BasicBlock *FunctionEmitter::externalDestination(const DolIRTerminator &term,
+                        ((continuation - source_.guest_start) & 3u) == 0;
+     const u32 continuationBlock =
+         local ? (continuation - source_.guest_start) / 4u : 0u;
++    if (cold_escapes_) {
++      if (!local || continuationBlock >= blocks_.size())
++        sideExit(continuation);
++      else
++        builder_.CreateBr(blocks_[continuationBlock]);
++      builder_.restoreIP(saved);
++      return callBlock;
++    }
+     BasicBlock *resume = BasicBlock::Create(context_, "call_resume", function_);
+-    BasicBlock *mismatch = BasicBlock::Create(context_, "call_mismatch", function_);
+-    Value *matches = builder_.CreateAnd(
+-        continues,
+-        builder_.CreateICmpEQ(returnedPC, builder_.getInt32(continuation)));
+-    if (!local || continuationBlock >= blocks_.size())
+-      matches = builder_.getFalse();
++    BasicBlock *mismatch =
++        BasicBlock::Create(context_, "call_mismatch", function_);
++    Value *matches =
++        local && continuationBlock < blocks_.size()
++            ? builder_.CreateICmpEQ(returnedPC, builder_.getInt32(continuation))
++            : static_cast<Value *>(builder_.getFalse());
+     builder_.CreateCondBr(matches, resume, mismatch);
+     builder_.SetInsertPoint(mismatch);
+     materialize(returnedPC);
+@@ -259,7 +246,7 @@ BasicBlock *FunctionEmitter::externalDestination(const DolIRTerminator &term,
+       loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, pc));
+   builder_.CreateCondBr(
+       builder_.CreateICmpEQ(returnedPC, builder_.getInt32(continuation)),
+-      resume, mismatch);
++      resume, mismatch, MDBuilder(context_).createBranchWeights(2000, 1));
+   builder_.SetInsertPoint(mismatch);
+   builder_.CreateRetVoid();
+   builder_.SetInsertPoint(resume);
+diff --git a/src/backend/llvm/emitter.cpp b/src/backend/llvm/emitter.cpp
+index bd5a965..4fcf83a 100644
+--- a/src/backend/llvm/emitter.cpp
++++ b/src/backend/llvm/emitter.cpp
+@@ -38,7 +38,8 @@ FunctionEmitter::FunctionEmitter(LLVMContext &context, Module &module,
+       expected_ram_size_(options.ram_size),
+       expected_mem2_size_(options.mem2_size) {
+   const Triple triple(module_.getTargetTriple());
+-  intrinsic_escapes_ = triple.isX86() && !modern_runtime_;
++  intrinsic_escapes_ =
++      triple.isX86() && !triple.isOSWindows() && !modern_runtime_;
+   cold_escapes_ = modern_runtime_ || intrinsic_escapes_ ||
+                   (triple.isAArch64() && !triple.isOSWindows());
+   u32 first = 0;
+diff --git a/src/backend/llvm/emitter.h b/src/backend/llvm/emitter.h
+index de35fe8..8550f25 100644
+--- a/src/backend/llvm/emitter.h
++++ b/src/backend/llvm/emitter.h
+@@ -187,7 +187,7 @@ private:
+                           u32 width);
+   llvm::Value *endianLoad(llvm::Value *pointer, llvm::Type *result_type,
+                           u32 width);
+-  llvm::Value *externalRead(llvm::Value *address, u32 width, llvm::Value **yielded);
++  llvm::Value *externalRead(llvm::Value *address, u32 width, llvm::Value **yielded); llvm::Value *tryL1CachePointer(llvm::Value *address, u32 width);
+   llvm::Value *emitGuestLoad(const DolIRInstruction &instruction,
+                              llvm::Value *address, llvm::Type *result_type,
+                              u32 width, bool sign);
+@@ -293,7 +293,7 @@ private:
+   bool modern_runtime_ = false;
+   u32 expected_ram_size_ = 0, expected_mem2_size_ = 0;
+   u32 current_pc_ = 0;
+-  llvm::Value *service_yield_ = nullptr;
++  llvm::Value *service_yield_ = nullptr; llvm::AllocaInst *l1_cache_ = nullptr;
+   bool service_yield_used_ = false, fp_available_checked_ = false;
+ };
+ } // namespace dolllvm
+diff --git a/src/backend/llvm/exits.cpp b/src/backend/llvm/exits.cpp
+index faf6f05..0c3ad20 100644
+--- a/src/backend/llvm/exits.cpp
++++ b/src/backend/llvm/exits.cpp
+@@ -3,6 +3,7 @@
+ #include <llvm/IR/BasicBlock.h>
+ #include <llvm/IR/Constants.h>
+ #include <llvm/IR/Intrinsics.h>
++#include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Module.h>
+ namespace dolllvm {
+ using namespace llvm;
+@@ -47,43 +48,45 @@ void FunctionEmitter::emitEntry() {
+     pair_f32_[reg] = builder_.CreateAlloca(pairF32, nullptr, "pair.f32");
+     pair_f64_[reg] = builder_.CreateAlloca(pairF64, nullptr, "pair.f64");
+   }
+-  for (u32 slot = 0; slot < DOLIR_STATE_COUNT; slot++) {
+-    if (!used_[slot])
+-      continue;
+-    auto stateSlot = static_cast<DolIRStateSlot>(slot);
+-    if (slotInMemory(stateSlot))
+-      continue;
+-    Value *initial = nullptr;
+-    if (native_abi_ && native_inputs_[slot]) {
+-      initial = native_inputs_[slot];
+-    } else {
+-      initial = loadContext(stateSlot);
+-    }
+-    if (modern_runtime_ && native_abi_ && !native_inputs_[slot] &&
+-        stateSlot != DOLIR_STATE_PC && stateSlot != DOLIR_STATE_TIMEBASE &&
+-        stateSlot != DOLIR_STATE_PROGRAM_EXCEPTION &&
+-        stateSlot != DOLIR_STATE_DOWNCOUNT) {
+-      Type *i64 = Type::getInt64Ty(context_);
+-      Value *values = modernStateValues();
+-      Value *dirtyMask = modernStateDirtyMask();
+-      const u32 word = slot / 64u;
+-      const u32 bit = slot & 63u;
+-      Value *maskWord = builder_.CreateLoad(
+-          i64, builder_.CreateInBoundsGEP(
+-                   i64, dirtyMask, builder_.getInt64(word)));
+-      Value *dirty = builder_.CreateICmpNE(
+-          builder_.CreateAnd(maskWord, builder_.getInt64(u64(1) << bit)),
+-          builder_.getInt64(0));
+-      Value *chained = builder_.CreateLoad(
+-          i64, builder_.CreateInBoundsGEP(
+-                   i64, values, builder_.getInt64(slot)));
+-      Type *target = type(dolir_state_type(stateSlot));
+-      chained = target->isDoubleTy() ? builder_.CreateBitCast(chained, target)
+-                                     : builder_.CreateZExtOrTrunc(chained, target);
+-      initial = builder_.CreateSelect(dirty, chained, initial);
++  const bool deferLoads =
++      !modern_runtime_ && !native_abi_ && semantics_ == DOLLLVM_SEMANTICS_FAST;
++  auto isControlSlot = [](u32 s) {
++    return (s >= DOLIR_STATE_GQR0 && s <= DOLIR_STATE_GQR7) ||
++           s == DOLIR_STATE_HID2 || s == DOLIR_STATE_FPSCR;
++  };
++  auto loadStateSlots = [&](bool controlsOnly, bool remainingOnly) {
++    for (u32 slot = 0; slot < DOLIR_STATE_COUNT; slot++) {
++      if (!used_[slot] || (controlsOnly && !isControlSlot(slot)) ||
++          (remainingOnly && isControlSlot(slot)))
++        continue;
++      auto stateSlot = static_cast<DolIRStateSlot>(slot);
++      if (slotInMemory(stateSlot)) continue;
++      Value *initial = (native_abi_ && native_inputs_[slot])
++                           ? native_inputs_[slot]
++                           : loadContext(stateSlot);
++      if (modern_runtime_ && native_abi_ && !native_inputs_[slot] &&
++          stateSlot != DOLIR_STATE_PC && stateSlot != DOLIR_STATE_TIMEBASE &&
++          stateSlot != DOLIR_STATE_PROGRAM_EXCEPTION &&
++          stateSlot != DOLIR_STATE_DOWNCOUNT) {
++        Type *i64 = Type::getInt64Ty(context_);
++        Value *dirtyMask = modernStateDirtyMask();
++        Value *maskWord = builder_.CreateLoad(
++            i64, builder_.CreateInBoundsGEP(i64, dirtyMask, builder_.getInt64(slot / 64u)));
++        Value *dirty = builder_.CreateICmpNE(
++            builder_.CreateAnd(maskWord, builder_.getInt64(u64(1) << (slot & 63u))),
++            builder_.getInt64(0));
++        Value *chained = builder_.CreateLoad(
++            i64, builder_.CreateInBoundsGEP(i64, modernStateValues(), builder_.getInt64(slot)));
++        Type *target = type(dolir_state_type(stateSlot));
++        chained = target->isDoubleTy() ? builder_.CreateBitCast(chained, target)
++                                       : builder_.CreateZExtOrTrunc(chained, target);
++        initial = builder_.CreateSelect(dirty, chained, initial);
++      }
++      builder_.CreateStore(initial, state_[slot]);
+     }
+-    builder_.CreateStore(initial, state_[slot]);
+-  }
++  };
++  if (!deferLoads)
++    loadStateSlots(false, false);
+   BasicBlock *nativeEntry =
+       BasicBlock::Create(context_, "native_entry", function_);
+   BasicBlock *query =
+@@ -96,7 +99,9 @@ void FunctionEmitter::emitEntry() {
+     Value *hostCall = loadOffset(pointer, offsetof(CPUState, host_call));
+     Value *noInterception = builder_.CreateCall(
+         expect, {builder_.CreateIsNull(hostCall), builder_.getTrue()});
+-    builder_.CreateCondBr(noInterception, nativeEntry, query);
++    builder_.CreateCondBr(
++        noInterception, nativeEntry, query,
++        MDBuilder(context_).createBranchWeights(10000, 1));
+   }
+   builder_.SetInsertPoint(query);
+   FunctionCallee available;
+@@ -129,7 +134,10 @@ void FunctionEmitter::emitEntry() {
+   if (modern_runtime_)
+     builder_.CreateStore(builder_.getInt32(4),
+                          builder_.CreateStructGEP(chainType(), chain_, 7));
+-  materialize(entry_pc_);
++  if (deferLoads)
++    storeContext(DOLIR_STATE_PC, entry_pc_);
++  else
++    materialize(entry_pc_);
+   returnFromBody();
+   builder_.SetInsertPoint(nativeEntry);
+   if (modern_runtime_) {
+@@ -163,14 +171,33 @@ void FunctionEmitter::emitEntry() {
+                               builder_.getInt32(expected_mem2_size_)));
+     builder_.CreateCall(assume, {mem2SizeValid});
+   }
++  if (deferLoads)
++    loadStateSlots(true, false);
+   initializeEntryControls();
+   BasicBlock *bad = BasicBlock::Create(context_, "entry_miss", function_);
++  const bool fastSplit =
++      deferLoads && source_.block_count > 0 && region_leaders_[0] &&
++      source_.blocks[0].terminator.kind != DOLIR_TERM_FALLBACK;
+   u32 nativeEntries = 0;
+-  for (u32 i = 0; i < source_.block_count; i++)
++  for (u32 i = fastSplit ? 1u : 0u; i < source_.block_count; i++)
+     nativeEntries += region_leaders_[i] &&
+                      source_.blocks[i].terminator.kind != DOLIR_TERM_FALLBACK;
++  if (fastSplit) {
++    BasicBlock *fastEntry = BasicBlock::Create(context_, "fast_entry", function_);
++    BasicBlock *midEntry = BasicBlock::Create(context_, "mid_entry", function_);
++    builder_.CreateCondBr(
++        builder_.CreateICmpEQ(entry_pc_, builder_.getInt32(source_.guest_start)),
++        fastEntry, midEntry, MDBuilder(context_).createBranchWeights(10000, 1));
++    builder_.SetInsertPoint(fastEntry);
++    loadStateSlots(false, true);
++    builder_.CreateBr(blocks_[0]);
++    builder_.SetInsertPoint(midEntry);
++    loadStateSlots(false, true);
++  } else if (deferLoads) {
++    loadStateSlots(false, true);
++  }
+   auto *dispatch = builder_.CreateSwitch(entry_pc_, bad, nativeEntries);
+-  for (u32 i = 0; i < source_.block_count; i++) {
++  for (u32 i = fastSplit ? 1u : 0u; i < source_.block_count; i++) {
+     if (!region_leaders_[i] ||
+         source_.blocks[i].terminator.kind == DOLIR_TERM_FALLBACK)
+       continue;
+diff --git a/src/backend/llvm/floating_point.cpp b/src/backend/llvm/floating_point.cpp
+index ad4c59e..2007d6b 100644
+--- a/src/backend/llvm/floating_point.cpp
++++ b/src/backend/llvm/floating_point.cpp
+@@ -26,6 +26,81 @@ void FunctionEmitter::emitExactFloat(u64 descriptor) {
+   };
+   Type *ptr = PointerType::getUnqual(context_);
+   Type *f64 = Type::getDoubleTy(context_);
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    if (op == DOLIR_EXACT_FCMPU || op == DOLIR_EXACT_FCMPO) {
++      Value *lhs = stateValue(fprSlot(a));
++      Value *rhs = stateValue(fprSlot(b));
++      Value *lt = builder_.CreateSelect(builder_.CreateFCmpOLT(lhs, rhs),
++                                        builder_.getInt32(8), builder_.getInt32(0));
++      Value *gt = builder_.CreateSelect(builder_.CreateFCmpOGT(lhs, rhs),
++                                        builder_.getInt32(4), builder_.getInt32(0));
++      Value *eq = builder_.CreateSelect(builder_.CreateFCmpOEQ(lhs, rhs),
++                                        builder_.getInt32(2), builder_.getInt32(0));
++      Value *un = builder_.CreateSelect(builder_.CreateFCmpUNO(lhs, rhs),
++                                        builder_.getInt32(1), builder_.getInt32(0));
++      Value *cr = builder_.CreateOr(builder_.CreateOr(lt, gt),
++                                    builder_.CreateOr(eq, un));
++      builder_.CreateStore(
++          cr, state_[static_cast<DolIRStateSlot>(DOLIR_STATE_CR0 + crfd)]);
++      return;
++    }
++    auto storeFastFloat = [&](Value *res, bool single) {
++      if (single) {
++        Value *s = builder_.CreateFPTrunc(res, Type::getFloatTy(context_));
++        Value *w = builder_.CreateFPExt(s, f64);
++        builder_.CreateStore(w, state_[fprSlot(d)]);
++        builder_.CreateStore(w, state_[ps1Slot(d)]);
++        Type *pairType = FixedVectorType::get(Type::getFloatTy(context_), 2);
++        Value *pair = PoisonValue::get(pairType);
++        pair = builder_.CreateInsertElement(pair, s, uint64_t{0});
++        pair = builder_.CreateInsertElement(pair, s, 1u);
++        builder_.CreateStore(pair, pair_f32_[d]);
++        fp_rep_[d] = FPRepresentation::PairF32;
++        fp_exact_single_[d] = true;
++        fp_denormal_safe_[d] = true;
++      } else {
++        builder_.CreateStore(res, state_[fprSlot(d)]);
++        fp_rep_[d] = FPRepresentation::Raw;
++        fp_exact_single_[d] = false;
++        fp_denormal_safe_[d] = false;
++      }
++      fp_value_class_[d] = FPValueClass::Unknown;
++    };
++    if (op >= DOLIR_EXACT_FADDS && op <= DOLIR_EXACT_FRSP) {
++      Value *va = op == DOLIR_EXACT_FRSP ? nullptr : stateValue(fprSlot(a));
++      Value *vb = stateValue(fprSlot(
++          op == DOLIR_EXACT_FMULS || op == DOLIR_EXACT_FMUL ? c : b));
++      Value *res = op == DOLIR_EXACT_FADDS || op == DOLIR_EXACT_FADD
++                       ? builder_.CreateFAdd(va, vb)
++                   : op == DOLIR_EXACT_FSUBS || op == DOLIR_EXACT_FSUB
++                       ? builder_.CreateFSub(va, vb)
++                   : op == DOLIR_EXACT_FMULS || op == DOLIR_EXACT_FMUL
++                       ? builder_.CreateFMul(va, vb)
++                   : op == DOLIR_EXACT_FDIVS || op == DOLIR_EXACT_FDIV
++                       ? builder_.CreateFDiv(va, vb)
++                       : vb;
++      storeFastFloat(res, op <= DOLIR_EXACT_FDIVS || op == DOLIR_EXACT_FRSP);
++      return;
++    }
++    if (op >= DOLIR_EXACT_FMADD && op <= DOLIR_EXACT_FNMSUBS) {
++      bool single = op >= DOLIR_EXACT_FMADDS && op <= DOLIR_EXACT_FNMSUBS;
++      bool subtract = op == DOLIR_EXACT_FMSUB || op == DOLIR_EXACT_FNMSUB ||
++                      op == DOLIR_EXACT_FMSUBS || op == DOLIR_EXACT_FNMSUBS;
++      bool negative = op == DOLIR_EXACT_FNMADD || op == DOLIR_EXACT_FNMSUB ||
++                      op == DOLIR_EXACT_FNMADDS || op == DOLIR_EXACT_FNMSUBS;
++      Value *va = stateValue(fprSlot(a));
++      Value *vc = stateValue(fprSlot(c));
++      Value *vb = stateValue(fprSlot(b));
++      Value *addend = subtract ? builder_.CreateFNeg(vb) : vb;
++      Function *fmaFn =
++          Intrinsic::getDeclaration(&module_, Intrinsic::fma, {f64});
++      Value *res = builder_.CreateCall(fmaFn, {va, vc, addend});
++      if (negative)
++        res = builder_.CreateFNeg(res);
++      storeFastFloat(res, single);
++      return;
++    }
++  }
+   syncState(DOLIR_STATE_FPSCR);
+ 
+   if (op == DOLIR_EXACT_FCMPU || op == DOLIR_EXACT_FCMPO) {
+diff --git a/src/backend/llvm/fpr_state.cpp b/src/backend/llvm/fpr_state.cpp
+index 9c7ee07..eb722aa 100644
+--- a/src/backend/llvm/fpr_state.cpp
++++ b/src/backend/llvm/fpr_state.cpp
+@@ -70,6 +70,16 @@ void FunctionEmitter::writePairF64(u32 reg, Value *pair, bool exactSingle,
+ 
+ Value *FunctionEmitter::constrainedPairBinary(unsigned intrinsic, Value *left,
+                                               Value *right) {
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    if (intrinsic == Intrinsic::experimental_constrained_fadd)
++      return builder_.CreateFAdd(left, right, "ps.math");
++    if (intrinsic == Intrinsic::experimental_constrained_fsub)
++      return builder_.CreateFSub(left, right, "ps.math");
++    if (intrinsic == Intrinsic::experimental_constrained_fmul)
++      return builder_.CreateFMul(left, right, "ps.math");
++    if (intrinsic == Intrinsic::experimental_constrained_fdiv)
++      return builder_.CreateFDiv(left, right, "ps.math");
++  }
+   auto *vector = dyn_cast<FixedVectorType>(left->getType());
+   if (vector && vector->getNumElements() == 2 &&
+       vector->getElementType()->isFloatTy()) {
+@@ -93,12 +103,16 @@ Value *FunctionEmitter::roundPairToSingle(Value *pair) {
+   Type *pairType = FixedVectorType::get(Type::getFloatTy(context_), 2);
+   if (pair->getType() == pairType)
+     return pair;
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST)
++    return builder_.CreateFPTrunc(pair, pairType, "ps.round");
+   return builder_.CreateConstrainedFPCast(
+       Intrinsic::experimental_constrained_fptrunc, pair, pairType, nullptr,
+       "ps.round", nullptr, RoundingMode::Dynamic, fp::ebIgnore);
+ }
+ 
+ Value *FunctionEmitter::forcePairedMultiplierPrecision(Value *pair) {
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST)
++    return pair;
+   Type *integerPair = FixedVectorType::get(Type::getInt64Ty(context_), 2);
+   auto splat = [integerPair](u64 value) {
+     return ConstantVector::getSplat(
+@@ -166,7 +180,7 @@ Value *FunctionEmitter::forcePairedMultiplierPrecision(Value *pair) {
+ 
+ Value *FunctionEmitter::preferPairedNaN(Value *result, Value *left,
+                                         Value *right, bool operandsFinite) {
+-  if (operandsFinite)
++  if (operandsFinite || semantics_ == DOLLLVM_SEMANTICS_FAST)
+     return result;
+   Value *resultNaN = builder_.CreateFCmpUNO(result, result);
+   Value *hasExceptionalLane =
+@@ -200,6 +214,10 @@ void FunctionEmitter::updateFPRF(Value *lane0) { pending_fprf_ = lane0; }
+ void FunctionEmitter::materializeFPRF() {
+   if (!pending_fprf_)
+     return;
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    pending_fprf_ = nullptr;
++    return;
++  }
+   Value *lane0 = pending_fprf_;
+   pending_fprf_ = nullptr;
+   Value *bits = builder_.CreateBitCast(lane0, Type::getInt32Ty(context_));
+diff --git a/src/backend/llvm/memory_fallback.cpp b/src/backend/llvm/memory_fallback.cpp
+index 9b9fcf8..be42fe6 100644
+--- a/src/backend/llvm/memory_fallback.cpp
++++ b/src/backend/llvm/memory_fallback.cpp
+@@ -1,7 +1,119 @@
+ #include "backend/llvm/emitter.h"
++#include "cpu/cpu.h"
++
++#include <llvm/IR/BasicBlock.h>
++#include <llvm/IR/Constants.h>
++#include <llvm/IR/Function.h>
++#include <llvm/IR/MDBuilder.h>
++#include <llvm/IR/Module.h>
++#include <llvm/TargetParser/Triple.h>
+ 
+ namespace dolllvm {
+ 
++using namespace llvm;
++
++static Function *getL1CacheHelper(Module &module) {
++  constexpr const char *name = "dol_get_l1_cache";
++  if (Function *existing = module.getFunction(name))
++    return existing;
++  LLVMContext &context = module.getContext();
++  Type *pointer = PointerType::getUnqual(context);
++  Type *i32 = Type::getInt32Ty(context);
++  Function *helper =
++      Function::Create(FunctionType::get(pointer, {pointer, pointer}, false),
++                       GlobalValue::InternalLinkage, name, module);
++  helper->setCallingConv(CallingConv::PreserveAll);
++  helper->addFnAttr(Attribute::Cold);
++  helper->addFnAttr(Attribute::NoInline);
++  helper->addFnAttr(Attribute::NoUnwind);
++  helper->addFnAttr(Attribute::WillReturn);
++  if (!Triple(module.getTargetTriple()).isOSBinFormatMachO())
++    helper->setSection(".text.unlikely.dol_get_l1_cache");
++  Value *ctx = helper->getArg(0);
++  Value *slot = helper->getArg(1);
++  BasicBlock *entry = BasicBlock::Create(context, "entry", helper);
++  BasicBlock *callExt = BasicBlock::Create(context, "call_ext", helper);
++  BasicBlock *nullRet = BasicBlock::Create(context, "null_ret", helper);
++  IRBuilder<> builder(entry);
++  Value *extPtrSlot = builder.CreateConstInBoundsGEP1_64(
++      Type::getInt8Ty(context), ctx, offsetof(CPUState, external_pointer));
++  Value *extPtrFn = builder.CreateLoad(pointer, extPtrSlot);
++  builder.CreateCondBr(builder.CreateIsNotNull(extPtrFn), callExt, nullRet);
++  builder.SetInsertPoint(callExt);
++  auto *extPtrType = FunctionType::get(pointer, {pointer, i32, i32}, false);
++  CallInst *fetched = builder.CreateCall(
++      extPtrType, extPtrFn,
++      {ctx, builder.getInt32(0xE0000000u), builder.getInt32(0x4000u)});
++  fetched->addFnAttr(Attribute::NoUnwind);
++  builder.CreateStore(fetched, slot);
++  builder.CreateRet(fetched);
++  builder.SetInsertPoint(nullRet);
++  builder.CreateRet(ConstantPointerNull::get(cast<PointerType>(pointer)));
++  return helper;
++}
++
++llvm::Value *FunctionEmitter::tryL1CachePointer(llvm::Value *address,
++                                                 u32 width) {
++  Type *pointer = PointerType::getUnqual(context_);
++  Value *cacheSlot = nullptr;
++  if (!modern_runtime_ && semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    if (GlobalVariable *existing = module_.getGlobalVariable("g_dol_l1_cache")) {
++      cacheSlot = existing;
++    } else {
++      cacheSlot = new GlobalVariable(
++          module_, pointer, false, GlobalValue::LinkOnceODRLinkage,
++          ConstantPointerNull::get(cast<PointerType>(pointer)),
++          "g_dol_l1_cache");
++    }
++  } else {
++    if (!l1_cache_) {
++      l1_cache_ = temporary(pointer, "l1_cache");
++      IRBuilder<> init(entry_->getTerminator());
++      init.CreateStore(ConstantPointerNull::get(cast<PointerType>(pointer)),
++                       l1_cache_);
++    }
++    cacheSlot = l1_cache_;
++  }
++  Value *offset = builder_.CreateSub(address, builder_.getInt32(0xE0000000u));
++  Value *inRange = builder_.CreateICmpULE(
++      offset, builder_.getInt32(0x4000u - width));
++  BasicBlock *entryBlock = builder_.GetInsertBlock();
++  BasicBlock *l1Hit = BasicBlock::Create(context_, "l1_hit", function_);
++  BasicBlock *l1Fetch = BasicBlock::Create(context_, "l1_fetch", function_);
++  BasicBlock *l1Gep = BasicBlock::Create(context_, "l1_gep", function_);
++  BasicBlock *l1Done = BasicBlock::Create(context_, "l1_done", function_);
++  builder_.CreateCondBr(inRange, l1Hit, l1Done,
++                        MDBuilder(context_).createBranchWeights(2000, 1));
++
++  builder_.SetInsertPoint(l1Hit);
++  Value *cached = builder_.CreateLoad(pointer, cacheSlot, "l1.base");
++  builder_.CreateCondBr(builder_.CreateIsNotNull(cached), l1Gep, l1Fetch,
++                        MDBuilder(context_).createBranchWeights(2000, 1));
++
++  builder_.SetInsertPoint(l1Fetch);
++  CallInst *fetched = builder_.CreateCall(
++      getL1CacheHelper(module_), {ctx_, cacheSlot}, "l1.fetched");
++  fetched->setCallingConv(CallingConv::PreserveAll);
++  fetched->addFnAttr(Attribute::NoUnwind);
++  builder_.CreateCondBr(builder_.CreateIsNotNull(fetched), l1Gep, l1Done);
++
++  builder_.SetInsertPoint(l1Gep);
++  PHINode *base = builder_.CreatePHI(pointer, 2, "l1.resolved");
++  base->addIncoming(cached, l1Hit);
++  base->addIncoming(fetched, l1Fetch);
++  Value *resolvedPtr =
++      builder_.CreateInBoundsGEP(Type::getInt8Ty(context_), base, offset);
++  builder_.CreateBr(l1Done);
++
++  builder_.SetInsertPoint(l1Done);
++  PHINode *result = builder_.CreatePHI(pointer, 3, "l1.ptr");
++  Value *nullPtr = ConstantPointerNull::get(cast<PointerType>(pointer));
++  result->addIncoming(nullPtr, entryBlock);
++  result->addIncoming(nullPtr, l1Fetch);
++  result->addIncoming(resolvedPtr, l1Gep);
++  return result;
++}
++
+ llvm::Value *FunctionEmitter::emitGuestLoad(llvm::Value *address,
+                                             llvm::Type *resultType, u32 width,
+                                             bool sign) {
+diff --git a/src/backend/llvm/memory_service.cpp b/src/backend/llvm/memory_service.cpp
+index 5f434e9..962c114 100644
+--- a/src/backend/llvm/memory_service.cpp
++++ b/src/backend/llvm/memory_service.cpp
+@@ -6,102 +6,142 @@
+ #include <llvm/IR/Function.h>
+ #include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Module.h>
++#include <llvm/TargetParser/Triple.h>
+ 
+ namespace dolllvm {
+ 
+ using namespace llvm;
+ 
+ namespace {
++constexpr u32 ServiceContinue = 0, ServiceException = 1, ServiceYield = 2;
++constexpr u32 ServiceStop = 4, ExitException = 1, ExitFallback = 2, ExitStop = 5;
+ 
+-constexpr u32 ServiceContinue = 0;
+-constexpr u32 ServiceException = 1;
+-constexpr u32 ServiceYield = 2;
+-constexpr u32 ServiceFallback = 3;
+-constexpr u32 ServiceStop = 4;
+-constexpr u32 ExitException = 1;
+-constexpr u32 ExitFallback = 2;
+-constexpr u32 ExitStop = 5;
++void markColdHelper(Function *fn, const char *name, bool preserveAll = true) {
++  if (preserveAll)
++    fn->setCallingConv(CallingConv::PreserveAll);
++  fn->addFnAttr(Attribute::Cold);
++  fn->addFnAttr(Attribute::NoInline);
++  fn->addFnAttr(Attribute::NoUnwind);
++  if (!Triple(fn->getParent()->getTargetTriple()).isOSBinFormatMachO())
++    fn->setSection(std::string(".text.unlikely.") + name);
++}
++
++Function *getExtReadHelper(Module &m) {
++  if (Function *f = m.getFunction("dol_ext_read")) return f;
++  LLVMContext &c = m.getContext();
++  Type *ptr = PointerType::getUnqual(c), *i32 = Type::getInt32Ty(c);
++  Type *i8 = Type::getInt8Ty(c), *i64 = Type::getInt64Ty(c);
++  Function *fn = Function::Create(FunctionType::get(i64, {ptr, i32, i8}, false),
++                                  GlobalValue::InternalLinkage, "dol_ext_read", m);
++  markColdHelper(fn, "dol_ext_read");
++  BasicBlock *e = BasicBlock::Create(c, "e", fn), *call = BasicBlock::Create(c, "c", fn), *z = BasicBlock::Create(c, "z", fn);
++  IRBuilder<> b(e);
++  Value *fp = b.CreateLoad(ptr, b.CreateConstInBoundsGEP1_64(i8, fn->getArg(0), offsetof(CPUState, external_read)));
++  b.CreateCondBr(b.CreateIsNotNull(fp), call, z);
++  b.SetInsertPoint(call);
++  b.CreateRet(b.CreateCall(FunctionType::get(i64, {ptr, i32, i8}, false), fp, {fn->getArg(0), fn->getArg(1), fn->getArg(2)}));
++  b.SetInsertPoint(z);
++  b.CreateRet(b.getInt64(0));
++  return fn;
++}
+ 
++Function *getExtWriteHelper(Module &m) {
++  if (Function *f = m.getFunction("dol_ext_write")) return f;
++  LLVMContext &c = m.getContext();
++  Type *ptr = PointerType::getUnqual(c), *i32 = Type::getInt32Ty(c);
++  Type *i8 = Type::getInt8Ty(c), *i64 = Type::getInt64Ty(c);
++  Function *fn = Function::Create(FunctionType::get(Type::getVoidTy(c), {ptr, i32, i64, i8}, false),
++                                  GlobalValue::InternalLinkage, "dol_ext_write", m);
++  markColdHelper(fn, "dol_ext_write");
++  BasicBlock *e = BasicBlock::Create(c, "e", fn), *call = BasicBlock::Create(c, "c", fn), *d = BasicBlock::Create(c, "d", fn);
++  IRBuilder<> b(e);
++  Value *fp = b.CreateLoad(ptr, b.CreateConstInBoundsGEP1_64(i8, fn->getArg(0), offsetof(CPUState, external_write)));
++  b.CreateCondBr(b.CreateIsNotNull(fp), call, d);
++  b.SetInsertPoint(call);
++  b.CreateCall(FunctionType::get(Type::getVoidTy(c), {ptr, i32, i64, i8}, false), fp,
++               {fn->getArg(0), fn->getArg(1), fn->getArg(2), fn->getArg(3)});
++  b.CreateBr(d);
++  b.SetInsertPoint(d);
++  b.CreateRetVoid();
++  return fn;
++}
+ } // namespace
+ 
+ Value *FunctionEmitter::externalRead(Value *address, u32 width, Value **yielded) {
+   *yielded = builder_.getFalse();
+   if (modern_runtime_) {
+-    Type *i32 = Type::getInt32Ty(context_);
+-    Type *i64 = Type::getInt64Ty(context_);
++    Type *i32 = Type::getInt32Ty(context_), *i64 = Type::getInt64Ty(context_);
+     Type *pointer = PointerType::getUnqual(context_);
+     const u32 blockIndex = (current_pc_ - source_.guest_start) / 4u;
+     Value *elapsed = builder_.CreateSub(
+-        builder_.CreateAdd(builder_.CreateLoad(i64, guard_cycles_local_),
+-                           builder_.CreateLoad(i64, cycles_)),
++        builder_.CreateAdd(builder_.CreateLoad(i64, guard_cycles_local_), builder_.CreateLoad(i64, cycles_)),
+         builder_.getInt64(source_.blocks[blockIndex].cycle_cost));
+     materializeMemoryService(current_pc_);
+-    AllocaInst *valueOut = temporary(i64, "read_service_value");
+-    AllocaInst *remainingOut = temporary(i32, "read_service_remaining");
++    AllocaInst *valueOut = temporary(i64, "read_service_value"), *remainingOut = temporary(i32, "read_service_remaining");
+     FunctionCallee service = module_.getOrInsertFunction(
+-        "moderngekko_read_memory",
+-        FunctionType::get(i32, {pointer, i32, i32, i32, i64, pointer, pointer},
+-                          false));
++        "moderngekko_read_memory", FunctionType::get(i32, {pointer, i32, i32, i32, i64, pointer, pointer}, false));
+     CallInst *status = builder_.CreateCall(
+-        service, {ctx_, builder_.getInt32(current_pc_), address,
+-                  builder_.getInt32(width), elapsed, valueOut, remainingOut});
++        service, {ctx_, builder_.getInt32(current_pc_), address, builder_.getInt32(width), elapsed, valueOut, remainingOut});
+     status->addFnAttr(Attribute::NoUnwind);
+-    Value *isYield =
+-        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceYield));
+-    Value *completed = builder_.CreateOr(
+-        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceContinue)), isYield);
+-    BasicBlock *resume =
+-        BasicBlock::Create(context_, "read_service_resume", function_);
+-    BasicBlock *failed =
+-        BasicBlock::Create(context_, "read_service_exit", function_);
+-    builder_.CreateCondBr(completed, resume, failed,
+-                          MDBuilder(context_).createBranchWeights(2000, 1));
+-
++    Value *isYield = builder_.CreateICmpEQ(status, builder_.getInt32(ServiceYield));
++    Value *completed = builder_.CreateOr(builder_.CreateICmpEQ(status, builder_.getInt32(ServiceContinue)), isYield);
++    BasicBlock *resume = BasicBlock::Create(context_, "read_service_resume", function_);
++    BasicBlock *failed = BasicBlock::Create(context_, "read_service_exit", function_);
++    builder_.CreateCondBr(completed, resume, failed, MDBuilder(context_).createBranchWeights(2000, 1));
+     builder_.SetInsertPoint(failed);
+     Value *reason = builder_.CreateSelect(
+-        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceException)),
+-        builder_.getInt32(ExitException),
+-        builder_.CreateSelect(
+-            builder_.CreateICmpEQ(status, builder_.getInt32(ServiceStop)),
+-            builder_.getInt32(ExitStop), builder_.getInt32(ExitFallback)));
++        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceException)), builder_.getInt32(ExitException),
++        builder_.CreateSelect(builder_.CreateICmpEQ(status, builder_.getInt32(ServiceStop)),
++                              builder_.getInt32(ExitStop), builder_.getInt32(ExitFallback)));
+     branchMemoryServiceFailure(reason, elapsed);
+-
+     builder_.SetInsertPoint(resume);
+     reloadCallCounters();
+-    Value *remaining = builder_.CreateLoad(i32, remainingOut);
+-    Value *budget =
+-        builder_.CreateAdd(elapsed, builder_.CreateZExt(remaining, i64));
++    Value *budget = builder_.CreateAdd(elapsed, builder_.CreateZExt(builder_.CreateLoad(i32, remainingOut), i64));
+     builder_.CreateStore(budget, builder_.CreateStructGEP(chainType(), chain_, 4));
+-    Value *completedCycles = builder_.CreateAdd(
+-        builder_.CreateLoad(i64, guard_cycles_local_),
+-        builder_.CreateLoad(i64, cycles_));
+-    *yielded = builder_.CreateOr(
+-        isYield, builder_.CreateICmpUGE(completedCycles, budget));
++    Value *completedCycles = builder_.CreateAdd(builder_.CreateLoad(i64, guard_cycles_local_), builder_.CreateLoad(i64, cycles_));
++    *yielded = builder_.CreateOr(isYield, builder_.CreateICmpUGE(completedCycles, budget));
+     return builder_.CreateLoad(i64, valueOut);
+   }
+ 
+   Type *pointer = PointerType::getUnqual(context_);
++  Value *l1Ptr = tryL1CachePointer(address, width);
++  BasicBlock *l1Hit = BasicBlock::Create(context_, "read_l1", function_);
++  BasicBlock *extCheck = BasicBlock::Create(context_, "read_ext_check", function_);
++  BasicBlock *join = BasicBlock::Create(context_, "read_slow_join", function_);
++  builder_.CreateCondBr(builder_.CreateIsNotNull(l1Ptr), l1Hit, extCheck, MDBuilder(context_).createBranchWeights(2000, 1));
++  builder_.SetInsertPoint(l1Hit);
++  Value *l1Val = endianLoad(l1Ptr, Type::getInt64Ty(context_), width);
++  builder_.CreateBr(join);
++  builder_.SetInsertPoint(extCheck);
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    CallInst *called = builder_.CreateCall(getExtReadHelper(module_), {ctx_, address, builder_.getInt8(width)});
++    called->setCallingConv(CallingConv::PreserveAll);
++    called->addFnAttr(Attribute::NoUnwind);
++    Value *exc = loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, exception));
++    BasicBlock *ok = BasicBlock::Create(context_, "read_fast_ok", function_), *failed = BasicBlock::Create(context_, "read_slow_exit", function_);
++    builder_.CreateCondBr(builder_.CreateICmpEQ(exc, builder_.getInt32(0)), ok, failed, MDBuilder(context_).createBranchWeights(2000, 1));
++    builder_.SetInsertPoint(failed);
++    returnFromBody();
++    builder_.SetInsertPoint(ok);
++    builder_.CreateBr(join);
++    builder_.SetInsertPoint(join);
++    PHINode *phi = builder_.CreatePHI(Type::getInt64Ty(context_), 2);
++    phi->addIncoming(l1Val, l1Hit);
++    phi->addIncoming(called, ok);
++    return phi;
++  }
+   Value *function = loadOffset(pointer, offsetof(CPUState, external_read));
+   BasicBlock *call = BasicBlock::Create(context_, "read_external", function_);
+   BasicBlock *zero = BasicBlock::Create(context_, "read_unmapped", function_);
+-  BasicBlock *join = BasicBlock::Create(context_, "read_slow_join", function_);
+-  builder_.CreateCondBr(builder_.CreateIsNotNull(function), call, zero,
+-                        MDBuilder(context_).createBranchWeights(2000, 1));
++  builder_.CreateCondBr(builder_.CreateIsNotNull(function), call, zero, MDBuilder(context_).createBranchWeights(2000, 1));
+   builder_.SetInsertPoint(call);
+   materialize(current_pc_);
+-  auto *functionType = FunctionType::get(
+-      Type::getInt64Ty(context_),
+-      {pointer, Type::getInt32Ty(context_), Type::getInt8Ty(context_)}, false);
+-  Value *called = builder_.CreateCall(
+-      functionType, function, {ctx_, address, builder_.getInt8(width)});
+-  Value *exception =
+-      loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, exception));
+-  BasicBlock *resume =
+-      BasicBlock::Create(context_, "read_slow_resume", function_);
+-  BasicBlock *failed =
+-      BasicBlock::Create(context_, "read_slow_exit", function_);
+-  builder_.CreateCondBr(builder_.CreateICmpEQ(exception, builder_.getInt32(0)),
+-                        resume, failed);
++  auto *functionType = FunctionType::get(Type::getInt64Ty(context_), {pointer, Type::getInt32Ty(context_), Type::getInt8Ty(context_)}, false);
++  Value *called = builder_.CreateCall(functionType, function, {ctx_, address, builder_.getInt8(width)});
++  Value *exception = loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, exception));
++  BasicBlock *resume = BasicBlock::Create(context_, "read_slow_resume", function_);
++  BasicBlock *failed = BasicBlock::Create(context_, "read_slow_exit", function_);
++  builder_.CreateCondBr(builder_.CreateICmpEQ(exception, builder_.getInt32(0)), resume, failed);
+   builder_.SetInsertPoint(failed);
+   returnFromBody();
+   builder_.SetInsertPoint(resume);
+@@ -112,7 +152,8 @@ Value *FunctionEmitter::externalRead(Value *address, u32 width, Value **yielded)
+   Value *empty = builder_.getInt64(0);
+   builder_.CreateBr(join);
+   builder_.SetInsertPoint(join);
+-  PHINode *phi = builder_.CreatePHI(Type::getInt64Ty(context_), 2);
++  PHINode *phi = builder_.CreatePHI(Type::getInt64Ty(context_), 3);
++  phi->addIncoming(l1Val, l1Hit);
+   phi->addIncoming(called, calledEnd);
+   phi->addIncoming(empty, zero);
+   return phi;
+@@ -120,13 +161,10 @@ Value *FunctionEmitter::externalRead(Value *address, u32 width, Value **yielded)
+ 
+ void FunctionEmitter::branchMemoryServiceFailure(Value *reason, Value *elapsed) {
+   if (!memory_service_failure_) {
+-    memory_service_failure_ =
+-        BasicBlock::Create(context_, "memory_service_failure", function_);
++    memory_service_failure_ = BasicBlock::Create(context_, "memory_service_failure", function_);
+     IRBuilder<> failureBuilder(memory_service_failure_);
+-    memory_service_failure_reason_ = failureBuilder.CreatePHI(
+-        Type::getInt32Ty(context_), 0, "memory_service_failure_reason");
+-    memory_service_failure_elapsed_ = failureBuilder.CreatePHI(
+-        Type::getInt64Ty(context_), 0, "memory_service_failure_elapsed");
++    memory_service_failure_reason_ = failureBuilder.CreatePHI(Type::getInt32Ty(context_), 0, "memory_service_failure_reason");
++    memory_service_failure_elapsed_ = failureBuilder.CreatePHI(Type::getInt64Ty(context_), 0, "memory_service_failure_elapsed");
+   }
+   BasicBlock *from = builder_.GetInsertBlock();
+   memory_service_failure_reason_->addIncoming(reason, from);
+@@ -135,23 +173,15 @@ void FunctionEmitter::branchMemoryServiceFailure(Value *reason, Value *elapsed)
+ }
+ 
+ void FunctionEmitter::emitMemoryServiceFailure() {
+-  if (!memory_service_failure_)
+-    return;
+-
++  if (!memory_service_failure_) return;
+   IRBuilderBase::InsertPoint saved = builder_.saveIP();
+   builder_.SetInsertPoint(memory_service_failure_);
+-  builder_.CreateStore(memory_service_failure_reason_,
+-                       builder_.CreateStructGEP(chainType(), chain_, 7));
+-  Value *localElapsed = builder_.CreateSub(
+-      memory_service_failure_elapsed_,
+-      builder_.CreateLoad(Type::getInt64Ty(context_), guard_cycles_local_));
++  builder_.CreateStore(memory_service_failure_reason_, builder_.CreateStructGEP(chainType(), chain_, 7));
++  Value *localElapsed = builder_.CreateSub(memory_service_failure_elapsed_, builder_.CreateLoad(Type::getInt64Ty(context_), guard_cycles_local_));
+   builder_.CreateStore(localElapsed, pending_cycles_);
+-
+   u64 registerDirty[DOLIR_STATE_MASK_WORDS]{};
+-  for (u32 slot = DOLIR_STATE_GPR0; slot <= DOLIR_STATE_PS1_31; slot++) {
+-    if (dirty_[slot])
+-      registerDirty[slot / 64u] |= u64(1) << (slot & 63u);
+-  }
++  for (u32 slot = DOLIR_STATE_GPR0; slot <= DOLIR_STATE_PS1_31; slot++)
++    if (dirty_[slot]) registerDirty[slot / 64u] |= u64(1) << (slot & 63u);
+   stageStateMask(registerDirty);
+   commitModernState();
+   returnFromBody();
+@@ -160,84 +190,81 @@ void FunctionEmitter::emitMemoryServiceFailure() {
+ 
+ Value *FunctionEmitter::externalWrite(Value *address, Value *value, u32 width) {
+   if (modern_runtime_) {
+-    Type *i32 = Type::getInt32Ty(context_);
+-    Type *i64 = Type::getInt64Ty(context_);
++    Type *i32 = Type::getInt32Ty(context_), *i64 = Type::getInt64Ty(context_);
+     Type *pointer = PointerType::getUnqual(context_);
+     const u32 blockIndex = (current_pc_ - source_.guest_start) / 4u;
+     Value *elapsed = builder_.CreateSub(
+-        builder_.CreateAdd(builder_.CreateLoad(i64, guard_cycles_local_),
+-                           builder_.CreateLoad(i64, cycles_)),
++        builder_.CreateAdd(builder_.CreateLoad(i64, guard_cycles_local_), builder_.CreateLoad(i64, cycles_)),
+         builder_.getInt64(source_.blocks[blockIndex].cycle_cost));
+     materializeMemoryService(current_pc_);
+     AllocaInst *remainingOut = temporary(i32, "write_service_remaining");
+     FunctionCallee service = module_.getOrInsertFunction(
+-        "moderngekko_write_memory",
+-        FunctionType::get(i32, {pointer, i32, i32, i64, i32, i64, pointer},
+-                          false));
++        "moderngekko_write_memory", FunctionType::get(i32, {pointer, i32, i32, i64, i32, i64, pointer}, false));
+     CallInst *status = builder_.CreateCall(
+-        service, {ctx_, builder_.getInt32(current_pc_), address,
+-                  builder_.CreateZExtOrTrunc(value, i64), builder_.getInt32(width),
+-                  elapsed, remainingOut});
++        service, {ctx_, builder_.getInt32(current_pc_), address, builder_.CreateZExtOrTrunc(value, i64),
++                  builder_.getInt32(width), elapsed, remainingOut});
+     status->addFnAttr(Attribute::NoUnwind);
+-    Value *isYield =
+-        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceYield));
+-    Value *completed = builder_.CreateOr(
+-        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceContinue)), isYield);
+-    BasicBlock *resume =
+-        BasicBlock::Create(context_, "write_service_resume", function_);
+-    BasicBlock *failed =
+-        BasicBlock::Create(context_, "write_service_exit", function_);
+-    builder_.CreateCondBr(completed, resume, failed,
+-                          MDBuilder(context_).createBranchWeights(2000, 1));
+-
++    Value *isYield = builder_.CreateICmpEQ(status, builder_.getInt32(ServiceYield));
++    Value *completed = builder_.CreateOr(builder_.CreateICmpEQ(status, builder_.getInt32(ServiceContinue)), isYield);
++    BasicBlock *resume = BasicBlock::Create(context_, "write_service_resume", function_);
++    BasicBlock *failed = BasicBlock::Create(context_, "write_service_exit", function_);
++    builder_.CreateCondBr(completed, resume, failed, MDBuilder(context_).createBranchWeights(2000, 1));
+     builder_.SetInsertPoint(failed);
+     Value *reason = builder_.CreateSelect(
+-        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceException)),
+-        builder_.getInt32(ExitException),
+-        builder_.CreateSelect(
+-            builder_.CreateICmpEQ(status, builder_.getInt32(ServiceStop)),
+-            builder_.getInt32(ExitStop), builder_.getInt32(ExitFallback)));
++        builder_.CreateICmpEQ(status, builder_.getInt32(ServiceException)), builder_.getInt32(ExitException),
++        builder_.CreateSelect(builder_.CreateICmpEQ(status, builder_.getInt32(ServiceStop)),
++                              builder_.getInt32(ExitStop), builder_.getInt32(ExitFallback)));
+     branchMemoryServiceFailure(reason, elapsed);
+-
+     builder_.SetInsertPoint(resume);
+     reloadCallCounters();
+-    Value *remaining = builder_.CreateLoad(i32, remainingOut);
+-    Value *budget =
+-        builder_.CreateAdd(elapsed, builder_.CreateZExt(remaining, i64));
++    Value *budget = builder_.CreateAdd(elapsed, builder_.CreateZExt(builder_.CreateLoad(i32, remainingOut), i64));
+     builder_.CreateStore(budget, builder_.CreateStructGEP(chainType(), chain_, 4));
+-    Value *completedCycles = builder_.CreateAdd(
+-        builder_.CreateLoad(i64, guard_cycles_local_),
+-        builder_.CreateLoad(i64, cycles_));
+-    return builder_.CreateOr(
+-        isYield, builder_.CreateICmpUGE(completedCycles, budget));
++    Value *completedCycles = builder_.CreateAdd(builder_.CreateLoad(i64, guard_cycles_local_), builder_.CreateLoad(i64, cycles_));
++    return builder_.CreateOr(isYield, builder_.CreateICmpUGE(completedCycles, budget));
+   }
+ 
+   Type *pointer = PointerType::getUnqual(context_);
++  Value *l1Ptr = tryL1CachePointer(address, width);
++  BasicBlock *l1Hit = BasicBlock::Create(context_, "write_l1", function_);
++  BasicBlock *extCheck = BasicBlock::Create(context_, "write_ext_check", function_);
++  BasicBlock *done = BasicBlock::Create(context_, "write_slow_done", function_);
++  builder_.CreateCondBr(builder_.CreateIsNotNull(l1Ptr), l1Hit, extCheck, MDBuilder(context_).createBranchWeights(2000, 1));
++  builder_.SetInsertPoint(l1Hit);
++  endianStore(l1Ptr, value, width);
++  builder_.CreateBr(done);
++  builder_.SetInsertPoint(extCheck);
++  Value *value64 = builder_.CreateZExtOrTrunc(value, Type::getInt64Ty(context_));
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    CallInst *call = builder_.CreateCall(getExtWriteHelper(module_), {ctx_, address, value64, builder_.getInt8(width)});
++    call->setCallingConv(CallingConv::PreserveAll);
++    call->addFnAttr(Attribute::NoUnwind);
++    Value *exc = loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, exception));
++    BasicBlock *failed = BasicBlock::Create(context_, "write_slow_exit", function_);
++    builder_.CreateCondBr(builder_.CreateICmpEQ(exc, builder_.getInt32(0)), done, failed, MDBuilder(context_).createBranchWeights(2000, 1));
++    builder_.SetInsertPoint(failed);
++    returnFromBody();
++    builder_.SetInsertPoint(done);
++    return builder_.getFalse();
++  }
+   Value *function = loadOffset(pointer, offsetof(CPUState, external_write));
++  BasicBlock *extDisp = BasicBlock::Create(context_, "write_ext_disp", function_);
++  builder_.CreateCondBr(builder_.CreateIsNotNull(function), extDisp, done);
++  builder_.SetInsertPoint(extDisp);
++  Value *isPipe = builder_.CreateICmpEQ(builder_.CreateAnd(address, builder_.getInt32(0xFFFFF000u)), builder_.getInt32(0xCC008000u));
++  BasicBlock *pipeCall = BasicBlock::Create(context_, "write_pipe", function_);
+   BasicBlock *call = BasicBlock::Create(context_, "write_external", function_);
+-  BasicBlock *done =
+-      BasicBlock::Create(context_, "write_slow_done", function_);
+-  builder_.CreateCondBr(builder_.CreateIsNotNull(function), call, done);
++  builder_.CreateCondBr(isPipe, pipeCall, call, MDBuilder(context_).createBranchWeights(2000, 1));
++  auto *functionType = FunctionType::get(Type::getVoidTy(context_), {pointer, Type::getInt32Ty(context_), Type::getInt64Ty(context_), Type::getInt8Ty(context_)}, false);
++  builder_.SetInsertPoint(pipeCall);
++  builder_.CreateCall(functionType, function, {ctx_, address, value64, builder_.getInt8(width)});
++  builder_.CreateBr(done);
+   builder_.SetInsertPoint(call);
+   materialize(current_pc_);
+-  auto *functionType = FunctionType::get(
+-      Type::getVoidTy(context_),
+-      {pointer, Type::getInt32Ty(context_), Type::getInt64Ty(context_),
+-       Type::getInt8Ty(context_)},
+-      false);
+-  builder_.CreateCall(
+-      functionType, function,
+-      {ctx_, address,
+-       builder_.CreateZExtOrTrunc(value, Type::getInt64Ty(context_)),
+-       builder_.getInt8(width)});
+-  Value *exception =
+-      loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, exception));
+-  BasicBlock *resume =
+-      BasicBlock::Create(context_, "write_slow_resume", function_);
+-  BasicBlock *failed =
+-      BasicBlock::Create(context_, "write_slow_exit", function_);
+-  builder_.CreateCondBr(builder_.CreateICmpEQ(exception, builder_.getInt32(0)),
+-                        resume, failed);
++  builder_.CreateCall(functionType, function, {ctx_, address, value64, builder_.getInt8(width)});
++  Value *exception = loadOffset(Type::getInt32Ty(context_), offsetof(CPUState, exception));
++  BasicBlock *resume = BasicBlock::Create(context_, "write_slow_resume", function_);
++  BasicBlock *failed = BasicBlock::Create(context_, "write_slow_exit", function_);
++  builder_.CreateCondBr(builder_.CreateICmpEQ(exception, builder_.getInt32(0)), resume, failed);
+   builder_.SetInsertPoint(failed);
+   returnFromBody();
+   builder_.SetInsertPoint(resume);
+diff --git a/src/backend/llvm/memory_store.cpp b/src/backend/llvm/memory_store.cpp
+index 642ecf6..150cf4e 100644
+--- a/src/backend/llvm/memory_store.cpp
++++ b/src/backend/llvm/memory_store.cpp
+@@ -11,6 +11,8 @@ namespace dolllvm {
+ using namespace llvm;
+ 
+ void FunctionEmitter::clearReservation(Value *address) {
++  if (!modern_runtime_ && semantics_ == DOLLLVM_SEMANTICS_FAST)
++    return;
+   Value *valid = builder_.CreateLoad(Type::getInt1Ty(context_),
+                                      state_[DOLIR_STATE_RESERVE_VALID]);
+   Value *reserved = builder_.CreateLoad(Type::getInt32Ty(context_),
+diff --git a/src/backend/llvm/paired_fma.cpp b/src/backend/llvm/paired_fma.cpp
+index 672d158..6121658 100644
+--- a/src/backend/llvm/paired_fma.cpp
++++ b/src/backend/llvm/paired_fma.cpp
+@@ -49,9 +49,11 @@ bool FunctionEmitter::emitVectorPairedFMA(DolIRExactPaired op, u32 d, u32 a,
+         subtract ? builder_.CreateFNeg(architecturalAddend, "ps.fma.subtract")
+                  : architecturalAddend;
+     Value *result = constrainedPairFMA(left, multiplier, addend);
+-    result = correctPairedFMARounding(result, left, multiplier, addend);
+-    result = preferPairedFMANaN(result, left, architecturalAddend,
+-                                architecturalMultiplier, operandsFinite);
++    if (semantics_ != DOLLLVM_SEMANTICS_FAST) {
++      result = correctPairedFMARounding(result, left, multiplier, addend);
++      result = preferPairedFMANaN(result, left, architecturalAddend,
++                                  architecturalMultiplier, operandsFinite);
++    }
+     Value *rounded = roundPairToSingle(result);
+     if (!negative)
+       return rounded;
+@@ -68,7 +70,7 @@ bool FunctionEmitter::emitVectorPairedFMA(DolIRExactPaired op, u32 d, u32 a,
+   };
+ 
+   Value *rounded;
+-  if (hasSingle && !singleSafe) {
++  if (hasSingle && !singleSafe && semantics_ != DOLLLVM_SEMANTICS_FAST) {
+     Value *nonIEEE = niEnabled();
+     BasicBlock *fast = BasicBlock::Create(context_, "fma_single", function_);
+     BasicBlock *strict =
+@@ -93,7 +95,8 @@ bool FunctionEmitter::emitVectorPairedFMA(DolIRExactPaired op, u32 d, u32 a,
+     selected->addIncoming(strictResult, strictEnd);
+     rounded = selected;
+   } else {
+-    rounded = emitPath(singleSafe);
++    rounded = emitPath(singleSafe ||
++                       (hasSingle && semantics_ == DOLLLVM_SEMANTICS_FAST));
+   }
+   writePairF32(d, rounded, true,
+                operandsFinite ? FPValueClass::NoNaN : FPValueClass::Unknown);
+@@ -103,6 +106,17 @@ bool FunctionEmitter::emitVectorPairedFMA(DolIRExactPaired op, u32 d, u32 a,
+ 
+ Value *FunctionEmitter::constrainedPairFMA(Value *left, Value *multiplier,
+                                            Value *addend) {
++  auto emitFMA = [&](Value *a, Value *b, Value *c, const char *name) -> Value * {
++    if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++      Function *fma =
++          Intrinsic::getDeclaration(&module_, Intrinsic::fma, {a->getType()});
++      return builder_.CreateCall(fma, {a, b, c}, name);
++    }
++    Function *fma = Intrinsic::getDeclaration(
++        &module_, Intrinsic::experimental_constrained_fma, {a->getType()});
++    return builder_.CreateConstrainedFPCall(
++        fma, {a, b, c}, name, RoundingMode::Dynamic, fp::ebIgnore);
++  };
+   auto *vector = dyn_cast<FixedVectorType>(left->getType());
+   if (vector && vector->getNumElements() == 2 &&
+       vector->getElementType()->isFloatTy()) {
+@@ -112,20 +126,12 @@ Value *FunctionEmitter::constrainedPairFMA(Value *left, Value *multiplier,
+         builder_.CreateShuffleVector(multiplier, zero, {0, 1, 2, 3});
+     Value *wideAddend =
+         builder_.CreateShuffleVector(addend, zero, {0, 1, 2, 3});
+-    Function *wideFMA = Intrinsic::getDeclaration(
+-        &module_, Intrinsic::experimental_constrained_fma,
+-        {wideLeft->getType()});
+-    Value *wide = builder_.CreateConstrainedFPCall(
+-        wideFMA, {wideLeft, wideMultiplier, wideAddend}, "ps.fma.native",
+-        RoundingMode::Dynamic, fp::ebIgnore);
++    Value *wide =
++        emitFMA(wideLeft, wideMultiplier, wideAddend, "ps.fma.native");
+     return builder_.CreateShuffleVector(wide, PoisonValue::get(wide->getType()),
+                                         {0, 1}, "ps.fma.pair");
+   }
+-  Function *fma = Intrinsic::getDeclaration(
+-      &module_, Intrinsic::experimental_constrained_fma, {left->getType()});
+-  return builder_.CreateConstrainedFPCall(fma, {left, multiplier, addend},
+-                                          "ps.fma", RoundingMode::Dynamic,
+-                                          fp::ebIgnore);
++  return emitFMA(left, multiplier, addend, "ps.fma");
+ }
+ 
+ Value *FunctionEmitter::correctPairedFMARounding(Value *result, Value *left,
+diff --git a/src/backend/llvm/paired_single.cpp b/src/backend/llvm/paired_single.cpp
+index 075fa2a..0070ca2 100644
+--- a/src/backend/llvm/paired_single.cpp
++++ b/src/backend/llvm/paired_single.cpp
+@@ -15,7 +15,8 @@ bool FunctionEmitter::emitVectorPaired(DolIRExactPaired op, u32 d, u32 a, u32 b,
+                                        u32 c) {
+   auto isSingle = [this](u32 reg) { return fp_exact_single_[reg]; };
+   auto singleMathSafe = [this, &isSingle](u32 reg) {
+-    return isSingle(reg) && fp_denormal_safe_[reg];
++    return isSingle(reg) &&
++           (semantics_ == DOLLLVM_SEMANTICS_FAST || fp_denormal_safe_[reg]);
+   };
+   auto finite = [this](u32 reg) {
+     return fp_value_class_[reg] >= FPValueClass::Finite;
+@@ -142,6 +143,24 @@ void FunctionEmitter::emitExactPaired(u64 descriptor) {
+   if (op < DOLIR_EXACT_PS_CMPU0 && op != DOLIR_EXACT_PS_RES &&
+       op != DOLIR_EXACT_PS_RSQRTE && emitVectorPaired(op, d, a, b, c))
+     return;
++  if (op >= DOLIR_EXACT_PS_CMPU0 && semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    bool lane1 = op == DOLIR_EXACT_PS_CMPU1 || op == DOLIR_EXACT_PS_CMPO1;
++    auto crSlot = static_cast<DolIRStateSlot>(DOLIR_STATE_CR0 + crfd);
++    Value *lhs = stateValue(lane1 ? ps1Slot(a) : fprSlot(a));
++    Value *rhs = stateValue(lane1 ? ps1Slot(b) : fprSlot(b));
++    Value *lt = builder_.CreateSelect(builder_.CreateFCmpOLT(lhs, rhs),
++                                      builder_.getInt32(8), builder_.getInt32(0));
++    Value *gt = builder_.CreateSelect(builder_.CreateFCmpOGT(lhs, rhs),
++                                      builder_.getInt32(4), builder_.getInt32(0));
++    Value *eq = builder_.CreateSelect(builder_.CreateFCmpOEQ(lhs, rhs),
++                                      builder_.getInt32(2), builder_.getInt32(0));
++    Value *un = builder_.CreateSelect(builder_.CreateFCmpUNO(lhs, rhs),
++                                      builder_.getInt32(1), builder_.getInt32(0));
++    Value *crVal = builder_.CreateOr(builder_.CreateOr(lt, gt),
++                                     builder_.CreateOr(eq, un));
++    builder_.CreateStore(crVal, state_[crSlot]);
++    return;
++  }
+   syncState(DOLIR_STATE_FPSCR);
+ 
+   if (op >= DOLIR_EXACT_PS_CMPU0) {
+diff --git a/src/backend/llvm/psq.cpp b/src/backend/llvm/psq.cpp
+index 38a1d04..08c9999 100644
+--- a/src/backend/llvm/psq.cpp
++++ b/src/backend/llvm/psq.cpp
+@@ -44,7 +44,7 @@ Value *FunctionEmitter::emitPSQ(const DolIRInstruction &inst) {
+     return emitKnownPSQ(inst, static_cast<u32>(knownType->getZExtValue()),
+                         static_cast<s32>(knownScale->getSExtValue()));
+ 
+-  if (modern_runtime_ && gqr == 0) {
++  if (gqr == 0) {
+     Value *gqr0 = gqrValue(0);
+     BasicBlock *common =
+         BasicBlock::Create(context_, "psq_gqr0_common", function_);
+@@ -53,10 +53,63 @@ Value *FunctionEmitter::emitPSQ(const DolIRInstruction &inst) {
+     builder_.CreateCondBr(builder_.CreateICmpEQ(gqr0, builder_.getInt32(0)),
+                           common, uncommon,
+                           MDBuilder(context_).createBranchWeights(2000, 1));
+-    builder_.SetInsertPoint(uncommon);
+-    sideExit(inst.guest_pc, 2);
++    if (modern_runtime_) {
++      builder_.SetInsertPoint(uncommon);
++      sideExit(inst.guest_pc, 2);
++      builder_.SetInsertPoint(common);
++      return emitKnownPSQ(inst, 0, 0);
++    }
++    if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++      builder_.SetInsertPoint(uncommon);
++      builder_.CreateBr(fallbackEdge(inst.guest_pc));
++      builder_.SetInsertPoint(common);
++      return emitKnownPSQ(inst, 0, 0);
++    }
++    BasicBlock *merge =
++        BasicBlock::Create(context_, "psq_gqr0_merge", function_);
+     builder_.SetInsertPoint(common);
+-    return emitKnownPSQ(inst, 0, 0);
++    Value *fastRes = emitKnownPSQ(inst, 0, 0);
++    auto postRep = fp_rep_;
++    auto postExact = fp_exact_single_;
++    auto postDenorm = fp_denormal_safe_;
++    auto postClass = fp_value_class_;
++    auto postKnown = known_state_;
++    bool postFPAvail = fp_available_checked_;
++    bool postPsqDirect = psq_direct_proven_;
++    bool postPsqIdx = psq_indexed_proven_;
++    BasicBlock *commonEnd = builder_.GetInsertBlock();
++    builder_.CreateBr(merge);
++    builder_.SetInsertPoint(uncommon);
++    materialize(inst.guest_pc);
++    Value *slowRes = builder_.CreateCall(
++        callee, {ctx_, builder_.getInt8(reg), address, builder_.getInt1(w),
++                 builder_.getInt8(gqr), builder_.getInt1(indexed),
++                 builder_.getInt32(inst.guest_pc)});
++    BasicBlock *resume =
++        BasicBlock::Create(context_, "psq_gqr0_resume", function_);
++    BasicBlock *failed =
++        BasicBlock::Create(context_, "psq_gqr0_exit", function_);
++    builder_.CreateCondBr(slowRes, resume, failed);
++    builder_.SetInsertPoint(failed);
++    returnFromBody();
++    builder_.SetInsertPoint(resume);
++    reloadUsedState();
++    if (load)
++      builder_.CreateStore(roundPairToSingle(pairF64(reg)), pair_f32_[reg]);
++    builder_.CreateBr(merge);
++    builder_.SetInsertPoint(merge);
++    fp_rep_ = postRep;
++    fp_exact_single_ = postExact;
++    fp_denormal_safe_ = postDenorm;
++    fp_value_class_ = postClass;
++    known_state_ = postKnown;
++    fp_available_checked_ = postFPAvail;
++    psq_direct_proven_ = postPsqDirect;
++    psq_indexed_proven_ = postPsqIdx;
++    PHINode *merged = builder_.CreatePHI(Type::getInt1Ty(context_), 2);
++    merged->addIncoming(fastRes, commonEnd);
++    merged->addIncoming(slowRes, resume);
++    return merged;
+   }
+ 
+   if (load)
+@@ -109,41 +162,82 @@ Value *FunctionEmitter::emitPSQ(const DolIRInstruction &inst) {
+   typeSwitch->addCase(builder_.getInt32(6), s8Block);
+   typeSwitch->addCase(builder_.getInt32(7), s16Block);
+ 
++  const bool fastNoReturn = !modern_runtime_ && semantics_ == DOLLLVM_SEMANTICS_FAST;
+   SmallVector<BasicBlock *, 5> fastEnds;
+-  auto emitStores = [&](BasicBlock *block, u32 width, int minValue,
+-                        int maxValue, bool unquantized) {
+-    builder_.SetInsertPoint(block);
+-    Value *pair = fp_rep_[reg] == FPRepresentation::PairF32 &&
+-                          (unquantized || fp_denormal_safe_[reg])
++  {
++    builder_.SetInsertPoint(f32Block);
++    Value *pair = fp_rep_[reg] == FPRepresentation::PairF32
+                       ? pairF32(reg)
+                       : pairF64(reg);
+     Value *lane0 = builder_.CreateExtractElement(pair, uint64_t{0});
+-    Value *lane0Bits = unquantized ? truncatePSQFloat(builder_, lane0)
+-                                   : quantizePSQFloat(builder_, lane0, scale,
+-                                                      minValue, maxValue);
+-    emitGuestStore(address, lane0Bits, width);
++    emitGuestStore(address, truncatePSQFloat(builder_, lane0), 4);
+     if (!w) {
+       Value *lane1 = builder_.CreateExtractElement(pair, 1u);
+-      Value *lane1Bits = unquantized ? truncatePSQFloat(builder_, lane1)
+-                                     : quantizePSQFloat(builder_, lane1, scale,
+-                                                        minValue, maxValue);
+-      emitGuestStore(builder_.CreateAdd(address, builder_.getInt32(width)),
+-                     lane1Bits, width);
++      emitGuestStore(builder_.CreateAdd(address, builder_.getInt32(4)),
++                     truncatePSQFloat(builder_, lane1), 4);
++    }
++    builder_.CreateBr(join);
++    fastEnds.push_back(builder_.GetInsertBlock());
++  }
++  BasicBlock *store1 = BasicBlock::Create(context_, "psq_store_w1", function_);
++  BasicBlock *store2 = BasicBlock::Create(context_, "psq_store_w2", function_);
++  struct QuantizedPair {
++    BasicBlock *block;
++    Value *b0;
++    Value *b1;
++  };
++  SmallVector<QuantizedPair, 2> w1In, w2In;
++  auto emitQuant = [&](BasicBlock *block, int minV, int maxV,
++                       BasicBlock *target, SmallVector<QuantizedPair, 2> &in) {
++    builder_.SetInsertPoint(block);
++    Value *pair = fp_rep_[reg] == FPRepresentation::PairF32 &&
++                          fp_denormal_safe_[reg]
++                      ? pairF32(reg)
++                      : pairF64(reg);
++    Value *b0 = quantizePSQFloat(
++        builder_, builder_.CreateExtractElement(pair, uint64_t{0}), scale,
++        minV, maxV);
++    Value *b1 = w ? nullptr
++                  : quantizePSQFloat(builder_,
++                                     builder_.CreateExtractElement(pair, 1u),
++                                     scale, minV, maxV);
++    in.push_back({builder_.GetInsertBlock(), b0, b1});
++    builder_.CreateBr(target);
++  };
++  emitQuant(u8Block, 0, 255, store1, w1In);
++  emitQuant(s8Block, -128, 127, store1, w1In);
++  emitQuant(u16Block, 0, 65535, store2, w2In);
++  emitQuant(s16Block, -32768, 32767, store2, w2In);
++
++  auto finishWidth = [&](BasicBlock *block, u32 width,
++                         const SmallVector<QuantizedPair, 2> &in) {
++    builder_.SetInsertPoint(block);
++    PHINode *p0 = builder_.CreatePHI(Type::getInt32Ty(context_), in.size());
++    for (const auto &q : in)
++      p0->addIncoming(q.b0, q.block);
++    PHINode *p1 =
++        w ? nullptr : builder_.CreatePHI(Type::getInt32Ty(context_), in.size());
++    if (p1) {
++      for (const auto &q : in)
++        p1->addIncoming(q.b1, q.block);
+     }
++    emitGuestStore(address, p0, width);
++    if (p1)
++      emitGuestStore(builder_.CreateAdd(address, builder_.getInt32(width)), p1,
++                     width);
+     builder_.CreateBr(join);
+     fastEnds.push_back(builder_.GetInsertBlock());
+   };
+-  emitStores(f32Block, 4, 0, 0, true);
+-  emitStores(u8Block, 1, 0, 255, false);
+-  emitStores(u16Block, 2, 0, 65535, false);
+-  emitStores(s8Block, 1, -128, 127, false);
+-  emitStores(s16Block, 2, -32768, 32767, false);
++  finishWidth(store1, 1, w1In);
++  finishWidth(store2, 2, w2In);
+ 
+   builder_.SetInsertPoint(slow);
+   Value *success = nullptr;
+   BasicBlock *resume = nullptr;
+   if (modern_runtime_) {
+     sideExit(inst.guest_pc, 2);
++  } else if (fastNoReturn) {
++    builder_.CreateBr(fallbackEdge(inst.guest_pc));
+   } else {
+     materialize(inst.guest_pc);
+     success = builder_.CreateCall(
+@@ -163,7 +257,7 @@ Value *FunctionEmitter::emitPSQ(const DolIRInstruction &inst) {
+ 
+   builder_.SetInsertPoint(join);
+   Value *result = ConstantInt::getTrue(context_);
+-  if (!modern_runtime_) {
++  if (!modern_runtime_ && !fastNoReturn) {
+     PHINode *merged =
+         builder_.CreatePHI(Type::getInt1Ty(context_), fastEnds.size() + 1);
+     for (BasicBlock *fastEnd : fastEnds)
+diff --git a/src/backend/llvm/psq_load.cpp b/src/backend/llvm/psq_load.cpp
+index 4b70a69..d2dd91d 100644
+--- a/src/backend/llvm/psq_load.cpp
++++ b/src/backend/llvm/psq_load.cpp
+@@ -51,6 +51,72 @@ Value *FunctionEmitter::emitPSQLoad(const DolIRInstruction &inst,
+                          alignmentValid),
+       dispatch, slow, MDBuilder(context_).createBranchWeights(1000, 1));
+ 
++  const bool fastNoReturn = !modern_runtime_ && semantics_ == DOLLLVM_SEMANTICS_FAST;
++  Value *fastHostPtr = nullptr;
++  if (fastNoReturn) {
++    builder_.SetInsertPoint(dispatch);
++    Value *isF32 = builder_.CreateICmpEQ(typeValue, builder_.getInt32(0));
++    Value *isOdd = builder_.CreateICmpNE(
++        builder_.CreateAnd(typeValue, builder_.getInt32(1)),
++        builder_.getInt32(0));
++    Value *elemBytes = builder_.CreateSelect(
++        isF32, builder_.getInt32(4),
++        builder_.CreateSelect(isOdd, builder_.getInt32(2),
++                              builder_.getInt32(1)));
++    Value *totalBytes = w ? elemBytes : builder_.CreateShl(elemBytes, 1u);
++    Value *normalized = normalizeAddress(address);
++    BasicBlock *ramHit = BasicBlock::Create(context_, "psq_load_ram", function_);
++    BasicBlock *chkMem2 =
++        BasicBlock::Create(context_, "psq_load_chk_mem2", function_);
++    BasicBlock *mem2Hit =
++        BasicBlock::Create(context_, "psq_load_mem2", function_);
++    BasicBlock *chkL1 = BasicBlock::Create(context_, "psq_load_chk_l1", function_);
++    BasicBlock *resolved =
++        BasicBlock::Create(context_, "psq_load_ptr_ready", function_);
++    Value *ramOk = builder_.CreateAnd(
++        builder_.CreateICmpUGE(ram_size_, totalBytes),
++        builder_.CreateICmpULE(
++            builder_.CreateSub(normalized, builder_.getInt32(GC_RAM_BASE)),
++            builder_.CreateSub(ram_size_, totalBytes)));
++    builder_.CreateCondBr(ramOk, ramHit, chkMem2,
++                          MDBuilder(context_).createBranchWeights(2000, 1));
++    builder_.SetInsertPoint(ramHit);
++    Value *ramPtr = builder_.CreateInBoundsGEP(
++        Type::getInt8Ty(context_), ram_,
++        builder_.CreateSub(normalized, builder_.getInt32(GC_RAM_BASE)));
++    builder_.CreateBr(resolved);
++    builder_.SetInsertPoint(chkMem2);
++    Value *mem2Ok = builder_.CreateAnd(
++        builder_.CreateIsNotNull(mem2_),
++        builder_.CreateAnd(
++            builder_.CreateICmpUGE(mem2_size_, totalBytes),
++            builder_.CreateICmpULE(
++                builder_.CreateSub(normalized,
++                                   builder_.getInt32(WII_MEM2_BASE)),
++                builder_.CreateSub(mem2_size_, totalBytes))));
++    builder_.CreateCondBr(mem2Ok, mem2Hit, chkL1,
++                          MDBuilder(context_).createBranchWeights(2000, 1));
++    builder_.SetInsertPoint(mem2Hit);
++    Value *mem2Ptr = builder_.CreateInBoundsGEP(
++        Type::getInt8Ty(context_), mem2_,
++        builder_.CreateSub(normalized, builder_.getInt32(WII_MEM2_BASE)));
++    builder_.CreateBr(resolved);
++    builder_.SetInsertPoint(chkL1);
++    Value *l1Ptr = tryL1CachePointer(address, w ? 4u : 8u);
++    BasicBlock *chkL1End = builder_.GetInsertBlock();
++    builder_.CreateCondBr(builder_.CreateIsNotNull(l1Ptr), resolved, slow,
++                          MDBuilder(context_).createBranchWeights(2000, 1));
++    builder_.SetInsertPoint(resolved);
++    PHINode *ptrPhi =
++        builder_.CreatePHI(PointerType::getUnqual(context_), 3, "psq.ptr");
++    ptrPhi->addIncoming(ramPtr, ramHit);
++    ptrPhi->addIncoming(mem2Ptr, mem2Hit);
++    ptrPhi->addIncoming(l1Ptr, chkL1End);
++    fastHostPtr = ptrPhi;
++  } else {
++    builder_.SetInsertPoint(dispatch);
++  }
++
+   BasicBlock *f32Block =
+       BasicBlock::Create(context_, "psq_load_f32", function_);
+   BasicBlock *u8Block = BasicBlock::Create(context_, "psq_load_u8", function_);
+@@ -59,7 +125,6 @@ Value *FunctionEmitter::emitPSQLoad(const DolIRInstruction &inst,
+   BasicBlock *s8Block = BasicBlock::Create(context_, "psq_load_s8", function_);
+   BasicBlock *s16Block =
+       BasicBlock::Create(context_, "psq_load_s16", function_);
+-  builder_.SetInsertPoint(dispatch);
+   SwitchInst *typeSwitch = builder_.CreateSwitch(typeValue, slow, 5);
+   typeSwitch->addCase(builder_.getInt32(0), f32Block);
+   typeSwitch->addCase(builder_.getInt32(4), u8Block);
+@@ -71,28 +136,41 @@ Value *FunctionEmitter::emitPSQLoad(const DolIRInstruction &inst,
+   auto emitLoads = [&](BasicBlock *block, u32 width, bool isSigned,
+                        bool unquantized) {
+     builder_.SetInsertPoint(block);
+-    auto loadLane = [&](Value *laneAddress) {
++    auto loadRaw = [&](Value *laneAddress, u32 laneIdx, Type *ty) {
++      if (fastHostPtr) {
++        Value *ptr =
++            laneIdx == 0
++                ? fastHostPtr
++                : builder_.CreateInBoundsGEP(Type::getInt8Ty(context_),
++                                             fastHostPtr,
++                                             builder_.getInt32(width));
++        return endianLoad(ptr, ty, width);
++      }
++      return emitGuestLoad(laneAddress, ty, width, false);
++    };
++    auto loadLane = [&](Value *laneAddress, u32 laneIdx) {
+       if (unquantized) {
+-        Value *bits =
+-            emitGuestLoad(laneAddress, Type::getInt32Ty(context_), 4, false);
+-        return std::pair<Value *, Value *>(
+-            builder_.CreateBitCast(bits, Type::getFloatTy(context_)),
+-            extendPSQFloat(builder_, module_, bits));
++        Value *bits = loadRaw(laneAddress, laneIdx, Type::getInt32Ty(context_));
++        Value *single = builder_.CreateBitCast(bits, Type::getFloatTy(context_));
++        Value *wide = semantics_ == DOLLLVM_SEMANTICS_FAST
++                          ? builder_.CreateFPExt(single, Type::getDoubleTy(context_))
++                          : extendPSQFloat(builder_, module_, bits);
++        return std::pair<Value *, Value *>(single, wide);
+       }
+       Type *integerType = IntegerType::get(context_, width * 8);
+-      Value *integer = emitGuestLoad(laneAddress, integerType, width, false);
++      Value *integer = loadRaw(laneAddress, laneIdx, integerType);
+       Value *single =
+           dequantizePSQInteger(builder_, integer, scaleValue, isSigned);
+       return std::pair<Value *, Value *>(
+           single, builder_.CreateFPExt(single, Type::getDoubleTy(context_)));
+     };
+ 
+-    auto lane0 = loadLane(address);
++    auto lane0 = loadLane(address, 0);
+     std::pair<Value *, Value *> lane1(
+         ConstantFP::get(Type::getFloatTy(context_), 1.0),
+         ConstantFP::get(Type::getDoubleTy(context_), 1.0));
+     if (!w)
+-      lane1 = loadLane(builder_.CreateAdd(address, builder_.getInt32(width)));
++      lane1 = loadLane(builder_.CreateAdd(address, builder_.getInt32(width)), 1);
+     Type *pairType = FixedVectorType::get(Type::getFloatTy(context_), 2);
+     Value *pair = PoisonValue::get(pairType);
+     pair = builder_.CreateInsertElement(pair, lane0.first, uint64_t{0});
+@@ -114,6 +192,8 @@ Value *FunctionEmitter::emitPSQLoad(const DolIRInstruction &inst,
+   BasicBlock *resume = nullptr;
+   if (modern_runtime_) {
+     sideExit(inst.guest_pc, 2);
++  } else if (fastNoReturn) {
++    builder_.CreateBr(fallbackEdge(inst.guest_pc));
+   } else {
+     Type *ptr = PointerType::getUnqual(context_);
+     auto callee = module_.getOrInsertFunction(
+@@ -143,7 +223,7 @@ Value *FunctionEmitter::emitPSQLoad(const DolIRInstruction &inst,
+ 
+   builder_.SetInsertPoint(join);
+   Value *result = ConstantInt::getTrue(context_);
+-  if (!modern_runtime_) {
++  if (!modern_runtime_ && !fastNoReturn) {
+     PHINode *merged =
+         builder_.CreatePHI(Type::getInt1Ty(context_), fastEnds.size() + 1);
+     for (BasicBlock *fastEnd : fastEnds)
+diff --git a/src/backend/llvm/psq_static.cpp b/src/backend/llvm/psq_static.cpp
+index efd8c39..92ccf43 100644
+--- a/src/backend/llvm/psq_static.cpp
++++ b/src/backend/llvm/psq_static.cpp
+@@ -56,30 +56,90 @@ Value *FunctionEmitter::emitKnownPSQ(const DolIRInstruction &inst, u32 type,
+   builder_.CreateCondBr(enabled, fast, slow,
+                         MDBuilder(context_).createBranchWeights(1000, 1));
+ 
++  const bool fastNoReturn = !modern_runtime_ && semantics_ == DOLLLVM_SEMANTICS_FAST;
+   builder_.SetInsertPoint(fast);
+   if (load) {
+-    auto loadLane = [&](Value *laneAddress) {
++    Value *fastHostPtr = nullptr;
++    if (fastNoReturn) {
++      u32 totalBytes = w ? width : width * 2u;
++      Value *normalized = normalizeAddress(address);
++      BasicBlock *ramHit =
++          BasicBlock::Create(context_, "psq_known_ram", function_);
++      BasicBlock *chkMem2 =
++          BasicBlock::Create(context_, "psq_known_chk_mem2", function_);
++      BasicBlock *mem2Hit =
++          BasicBlock::Create(context_, "psq_known_mem2", function_);
++      BasicBlock *chkL1 =
++          BasicBlock::Create(context_, "psq_known_chk_l1", function_);
++      BasicBlock *resolved =
++          BasicBlock::Create(context_, "psq_known_ptr_ready", function_);
++      builder_.CreateCondBr(
++          rangeCheck(normalized, GC_RAM_BASE, ram_size_, totalBytes), ramHit,
++          chkMem2, MDBuilder(context_).createBranchWeights(2000, 1));
++      builder_.SetInsertPoint(ramHit);
++      Value *ramPtr = builder_.CreateInBoundsGEP(
++          Type::getInt8Ty(context_), ram_,
++          builder_.CreateSub(normalized, builder_.getInt32(GC_RAM_BASE)));
++      builder_.CreateBr(resolved);
++      builder_.SetInsertPoint(chkMem2);
++      Value *mem2Ok = builder_.CreateAnd(
++          builder_.CreateIsNotNull(mem2_),
++          rangeCheck(normalized, WII_MEM2_BASE, mem2_size_, totalBytes));
++      builder_.CreateCondBr(mem2Ok, mem2Hit, chkL1,
++                            MDBuilder(context_).createBranchWeights(2000, 1));
++      builder_.SetInsertPoint(mem2Hit);
++      Value *mem2Ptr = builder_.CreateInBoundsGEP(
++          Type::getInt8Ty(context_), mem2_,
++          builder_.CreateSub(normalized, builder_.getInt32(WII_MEM2_BASE)));
++      builder_.CreateBr(resolved);
++      builder_.SetInsertPoint(chkL1);
++      Value *l1Ptr = tryL1CachePointer(address, totalBytes);
++      BasicBlock *chkL1End = builder_.GetInsertBlock();
++      builder_.CreateCondBr(builder_.CreateIsNotNull(l1Ptr), resolved, slow,
++                            MDBuilder(context_).createBranchWeights(2000, 1));
++      builder_.SetInsertPoint(resolved);
++      PHINode *ptrPhi =
++          builder_.CreatePHI(PointerType::getUnqual(context_), 3, "psq.ptr");
++      ptrPhi->addIncoming(ramPtr, ramHit);
++      ptrPhi->addIncoming(mem2Ptr, mem2Hit);
++      ptrPhi->addIncoming(l1Ptr, chkL1End);
++      fastHostPtr = ptrPhi;
++    }
++    auto loadRaw = [&](Value *laneAddress, u32 laneIdx, Type *ty) {
++      if (fastHostPtr) {
++        Value *ptr =
++            laneIdx == 0
++                ? fastHostPtr
++                : builder_.CreateInBoundsGEP(Type::getInt8Ty(context_),
++                                             fastHostPtr,
++                                             builder_.getInt32(width));
++        return endianLoad(ptr, ty, width);
++      }
++      return emitGuestLoad(laneAddress, ty, width, false);
++    };
++    auto loadLane = [&](Value *laneAddress, u32 laneIdx) {
+       if (type == 0) {
+-        Value *bits =
+-            emitGuestLoad(laneAddress, Type::getInt32Ty(context_), 4, false);
+-        return std::pair<Value *, Value *>(
+-            builder_.CreateBitCast(bits, Type::getFloatTy(context_)),
+-            extendPSQFloat(builder_, module_, bits));
++        Value *bits = loadRaw(laneAddress, laneIdx, Type::getInt32Ty(context_));
++        Value *single = builder_.CreateBitCast(bits, Type::getFloatTy(context_));
++        Value *wide = semantics_ == DOLLLVM_SEMANTICS_FAST
++                          ? builder_.CreateFPExt(single, Type::getDoubleTy(context_))
++                          : extendPSQFloat(builder_, module_, bits);
++        return std::pair<Value *, Value *>(single, wide);
+       }
+       Type *integerType = IntegerType::get(context_, width * 8);
+-      Value *integer = emitGuestLoad(laneAddress, integerType, width, false);
++      Value *integer = loadRaw(laneAddress, laneIdx, integerType);
+       Value *single = dequantizePSQInteger(
+           builder_, integer, builder_.getInt32(static_cast<u32>(scale)),
+           type == 6 || type == 7);
+       return std::pair<Value *, Value *>(
+           single, builder_.CreateFPExt(single, Type::getDoubleTy(context_)));
+     };
+-    auto lane0 = loadLane(address);
++    auto lane0 = loadLane(address, 0);
+     std::pair<Value *, Value *> lane1(
+         ConstantFP::get(Type::getFloatTy(context_), 1.0),
+         ConstantFP::get(Type::getDoubleTy(context_), 1.0));
+     if (!w)
+-      lane1 = loadLane(builder_.CreateAdd(address, builder_.getInt32(width)));
++      lane1 = loadLane(builder_.CreateAdd(address, builder_.getInt32(width)), 1);
+     Type *pairType = FixedVectorType::get(Type::getFloatTy(context_), 2);
+     Value *pair = PoisonValue::get(pairType);
+     pair = builder_.CreateInsertElement(pair, lane0.first, uint64_t{0});
+@@ -94,18 +154,27 @@ Value *FunctionEmitter::emitKnownPSQ(const DolIRInstruction &inst, u32 type,
+                       : pairF64(reg);
+     auto storeLane = [&](Value *laneAddress, u32 lane) {
+       Value *value = builder_.CreateExtractElement(pair, lane);
+-      Value *bits =
+-          type == 0
+-              ? truncatePSQFloat(builder_, value)
+-              : quantizePSQFloat(builder_, value,
+-                                 builder_.getInt32(static_cast<u32>(scale)),
+-                                 type == 6   ? -128
+-                                 : type == 7 ? -32768
+-                                             : 0,
+-                                 type == 4   ? 255
+-                                 : type == 5 ? 65535
+-                                 : type == 6 ? 127
+-                                             : 32767);
++      Value *bits;
++      if (type == 0) {
++        if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++          Value *single = value->getType()->isFloatTy()
++                              ? value
++                              : builder_.CreateFPTrunc(value, builder_.getFloatTy());
++          bits = builder_.CreateBitCast(single, builder_.getInt32Ty());
++        } else {
++          bits = truncatePSQFloat(builder_, value);
++        }
++      } else {
++        bits = quantizePSQFloat(builder_, value,
++                                builder_.getInt32(static_cast<u32>(scale)),
++                                type == 6   ? -128
++                                : type == 7 ? -32768
++                                            : 0,
++                                type == 4   ? 255
++                                : type == 5 ? 65535
++                                : type == 6 ? 127
++                                            : 32767);
++      }
+       emitGuestStore(laneAddress, bits, width);
+     };
+     storeLane(address, 0);
+@@ -120,6 +189,8 @@ Value *FunctionEmitter::emitKnownPSQ(const DolIRInstruction &inst, u32 type,
+   BasicBlock *resume = nullptr;
+   if (modern_runtime_) {
+     sideExit(inst.guest_pc, 2);
++  } else if (fastNoReturn) {
++    builder_.CreateBr(fallbackEdge(inst.guest_pc));
+   } else {
+     materialize(inst.guest_pc);
+     success = builder_.CreateCall(
+@@ -141,7 +212,7 @@ Value *FunctionEmitter::emitKnownPSQ(const DolIRInstruction &inst, u32 type,
+ 
+   builder_.SetInsertPoint(join);
+   Value *result = ConstantInt::getTrue(context_);
+-  if (!modern_runtime_) {
++  if (!modern_runtime_ && !fastNoReturn) {
+     PHINode *merged = builder_.CreatePHI(Type::getInt1Ty(context_), 2);
+     merged->addIncoming(result, fastEnd);
+     merged->addIncoming(success, resume);
+diff --git a/src/backend/llvm/register_state.cpp b/src/backend/llvm/register_state.cpp
+index f7b042b..0eae5c8 100644
+--- a/src/backend/llvm/register_state.cpp
++++ b/src/backend/llvm/register_state.cpp
+@@ -84,7 +84,15 @@ void FunctionEmitter::scanState() {
+         dirty_[DOLIR_STATE_TIMEBASE] = dirty_[DOLIR_STATE_TIMEBASE] ||
+                                        inst.aux == DOLIR_HELPER_TIMEBASE_WRITE;
+       }
++      const bool skipReserve =
++          !modern_runtime_ && semantics_ == DOLLLVM_SEMANTICS_FAST &&
++          (inst.op == DOLIR_OP_GUEST_STORE ||
++           (inst.op == DOLIR_OP_HELPER_CALL &&
++            inst.aux == DOLIR_HELPER_PSQ_STORE));
+       for (u32 slot = 0; slot < DOLIR_STATE_COUNT; slot++) {
++        if (skipReserve && (slot == DOLIR_STATE_RESERVE_ADDR ||
++                            slot == DOLIR_STATE_RESERVE_VALID))
++          continue;
+         auto stateSlot = static_cast<DolIRStateSlot>(slot);
+         bool reads = dolir_state_mask_test(inst.state_uses, stateSlot);
+         bool writes = dolir_state_mask_test(inst.state_defs, stateSlot);
+diff --git a/src/backend/llvm/special_instructions.cpp b/src/backend/llvm/special_instructions.cpp
+index 1814a18..06d8059 100644
+--- a/src/backend/llvm/special_instructions.cpp
++++ b/src/backend/llvm/special_instructions.cpp
+@@ -5,6 +5,7 @@
+ #include <llvm/IR/Constants.h>
+ #include <llvm/IR/Function.h>
+ #include <llvm/IR/Intrinsics.h>
++#include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Module.h>
+ 
+ namespace dolllvm {
+@@ -104,7 +105,8 @@ Value *FunctionEmitter::emitFPAvailable(u32 pc) {
+   BasicBlock *fast = builder_.GetInsertBlock();
+   BasicBlock *good = BasicBlock::Create(context_, "fp_ok", function_);
+   BasicBlock *cold = BasicBlock::Create(context_, "fp_check", function_);
+-  builder_.CreateCondBr(enabled, good, cold);
++  builder_.CreateCondBr(enabled, good, cold,
++                        MDBuilder(context_).createBranchWeights(10000, 1));
+   builder_.SetInsertPoint(cold);
+   if (modern_runtime_) {
+     Value *exceptions = builder_.CreateLoad(Type::getInt32Ty(context_),
+@@ -116,6 +118,12 @@ Value *FunctionEmitter::emitFPAvailable(u32 pc) {
+     fp_available_checked_ = true;
+     return ConstantInt::getTrue(context_);
+   }
++  if (semantics_ == DOLLLVM_SEMANTICS_FAST) {
++    builder_.CreateBr(fallbackEdge(pc));
++    builder_.SetInsertPoint(good);
++    fp_available_checked_ = true;
++    return ConstantInt::getTrue(context_);
++  }
+   materialize(pc);
+   auto callee = module_.getOrInsertFunction(
+       "ppc_fp_available", FunctionType::get(Type::getInt1Ty(context_),
+diff --git a/src/backend/llvm/target.cpp b/src/backend/llvm/target.cpp
+index 401626e..93b345b 100644
+--- a/src/backend/llvm/target.cpp
++++ b/src/backend/llvm/target.cpp
+@@ -1,6 +1,7 @@
+ #include "backend/llvm/target.h"
+ 
+ #include <array>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include <llvm/MC/TargetRegistry.h>
+@@ -99,6 +100,9 @@ bool resolveTargetProfile(const DolLLVMOptions *options, TargetProfile &result,
+     result.triple = hostTriple;
+   Triple triple(result.triple);
+   if (id == DOLLLVM_TARGET_HOST) {
++    if (const char *envCpu = std::getenv("DOLRECOMP_LLVM_CPU");
++        envCpu && envCpu[0])
++      result.cpu = envCpu;
+     result.aarch64 = triple.isAArch64();
+     if (!triple.isX86() && !triple.isAArch64()) {
+       error = "host profile requires x86-64 or AArch64";
+diff --git a/src/backend/llvm/timing.cpp b/src/backend/llvm/timing.cpp
+index 677ee63..199429a 100644
+--- a/src/backend/llvm/timing.cpp
++++ b/src/backend/llvm/timing.cpp
+@@ -104,18 +104,29 @@ void FunctionEmitter::emitBudgetGuard(u32 pc) {
+   Value *cycles = builder_.CreateAdd(
+       builder_.CreateLoad(i64, guard_cycles_local_),
+       builder_.CreateLoad(i64, cycles_));
+-  Value *overCycles = builder_.CreateICmpUGE(
+-      cycles, modern_runtime_ ? builder_.CreateLoad(i64,
+-                                                    builder_.CreateStructGEP(
+-                                                        chainType(), chain_, 4))
+-                              : static_cast<Value *>(ConstantInt::get(i64, 256)));
++  Value *budgetValue = nullptr;
++  u64 stepLimit = 2048;
++  if (modern_runtime_) {
++    budgetValue = builder_.CreateLoad(
++        i64, builder_.CreateStructGEP(chainType(), chain_, 4));
++  } else if (semantics_ == DOLLLVM_SEMANTICS_FAST &&
++             !used_[DOLIR_STATE_TIMEBASE]) {
++    Value *rawBudget = loadOffset(i64, offsetof(CPUState, cycle_budget));
++    Value *minBudget = ConstantInt::get(i64, 256);
++    budgetValue = builder_.CreateSelect(
++        builder_.CreateICmpSGT(rawBudget, minBudget), rawBudget, minBudget);
++    stepLimit = 32768;
++  } else {
++    budgetValue = ConstantInt::get(i64, 256);
++  }
++  Value *overCycles = builder_.CreateICmpUGE(cycles, budgetValue);
+   Value *exhausted = overCycles;
+   if (!native_abi_ || !cold_escapes_) {
+     Value *steps = builder_.CreateLoad(i64, guard_steps_);
+     Value *nextSteps = builder_.CreateAdd(steps, ConstantInt::get(i64, 1));
+     builder_.CreateStore(nextSteps, guard_steps_);
+-    Value *overSteps = builder_.CreateICmpUGE(
+-        nextSteps, ConstantInt::get(i64, 2048));
++    Value *overSteps =
++        builder_.CreateICmpUGE(nextSteps, ConstantInt::get(i64, stepLimit));
+     exhausted = builder_.CreateOr(overCycles, overSteps);
+   }
+ 
+diff --git a/src/ir/dolir_builder.c b/src/ir/dolir_builder.c
+index 5603315..44784e3 100644
+--- a/src/ir/dolir_builder.c
++++ b/src/ir/dolir_builder.c
+@@ -631,6 +631,15 @@ static bool lower_integer(Builder* b) {
+     }
+ }
+ 
++static DolIRValue byte_reverse(Builder* b, DolIRValue value, u8 width) {
++    if (width == 2) {
++        DolIRValue half = trunc_value(b, DOLIR_TYPE_I16, value);
++        return zext_value(b, DOLIR_TYPE_I32,
++                          unary(b, DOLIR_OP_BSWAP, DOLIR_TYPE_I16, half));
++    }
++    return unary(b, DOLIR_OP_BSWAP, DOLIR_TYPE_I32, value);
++}
++
+ static bool lower_memory(Builder* b) {
+     const PPCInst* i = b->inst;
+     bool indexed = false;
+@@ -681,12 +690,12 @@ static bool lower_memory(Builder* b) {
+         if (load) {
+             DolIRValue value = guest_load(b, address, width, sign);
+             if (reverse)
+-                value = unary(b, DOLIR_OP_BSWAP, DOLIR_TYPE_I32, value);
++                value = byte_reverse(b, value, width);
+             set_gpr(b, i->rD, value);
+         } else {
+             DolIRValue value = gpr(b, i->rS);
+             if (reverse)
+-                value = unary(b, DOLIR_OP_BSWAP, DOLIR_TYPE_I32, value);
++                value = byte_reverse(b, value, width);
+             guest_store(b, address, value, width);
+         }
+         if (update)
+diff --git a/tests/test_dolir.c b/tests/test_dolir.c
+index 730834e..1548b1e 100644
+--- a/tests/test_dolir.c
++++ b/tests/test_dolir.c
+@@ -309,6 +309,31 @@ static bool test_segment_registers(void) {
+     return true;
+ }
+ 
++static bool test_halfword_byte_reverse(void) {
++    PPCInst insts[] = {
++        decode(0x7C60262Cu, 0x80002600u),
++        decode(0x7CA0272Cu, 0x80002604u),
++        decode(0x4E800020u, 0x80002608u),
++    };
++    DolIRModule module;
++    dolir_module_init(&module);
++    CHECK(dolir_build_chunk(&module, insts, 3, 0x80002600u));
++    CHECK(dolir_verify(&module, stderr));
++    u32 bswaps = 0;
++    for (u32 b = 0; b < module.functions[0].block_count; b++) {
++        DolIRBlock* block = &module.functions[0].blocks[b];
++        for (u32 i = 0; i < block->instruction_count; i++) {
++            if (block->instructions[i].op == DOLIR_OP_BSWAP) {
++                CHECK(block->instructions[i].type == DOLIR_TYPE_I16);
++                bswaps++;
++            }
++        }
++    }
++    CHECK(bswaps == 2);
++    dolir_module_free(&module);
++    return true;
++}
++
+ static bool test_cache_timing(void) {
+     PPCInst dcbst = decode(0x7C11906Cu, 0x80005000u);
+     PPCInst icbi = decode(0x7C1BE7ACu, 0x80005004u);
+@@ -322,7 +347,7 @@ int main(void) {
+         !test_static_memory_provenance() ||
+         !test_mem2_and_bounded_memory_provenance() ||
+         !test_float_record_and_paired_compare() || !test_segment_registers() ||
+-        !test_cache_timing())
++        !test_halfword_byte_reverse() || !test_cache_timing())
+         return 1;
+     puts("dolir tests passed");
+     return 0;

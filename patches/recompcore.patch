@@ -1,0 +1,689 @@
+diff --git a/GXRuntime/include/core/cpu.h b/GXRuntime/include/core/cpu.h
+index e242b00..cd1e114 100644
+--- a/GXRuntime/include/core/cpu.h
++++ b/GXRuntime/include/core/cpu.h
+@@ -404,6 +404,7 @@ static inline bool ppc_fp_available_inline(CPUState* cpu, u32 cia) {
+ }
+ void ppc_fallback_instruction(CPUState* cpu, u32 raw, u32 cia);
+ bool ppc_host_call(CPUState* cpu, u32 address);
++bool ppc_native_region_available(CPUState* cpu, u32 start, u32 end);
+ void ppc_system_call_exception(CPUState* cpu, u32 cia);
+ void ppc_dsi_exception(CPUState* cpu, u32 ea, u32 cia, u32 dsisr);
+ void ppc_alignment_exception(CPUState* cpu, u32 ea, u32 cia);
+diff --git a/GXRuntime/src/core/cpu.c b/GXRuntime/src/core/cpu.c
+index 345b960..c591131 100644
+--- a/GXRuntime/src/core/cpu.c
++++ b/GXRuntime/src/core/cpu.c
+@@ -24,7 +24,7 @@
+  * offset (into cpu->ram) about to be written, `size` the width in bytes. */
+ PPCMemWriteJournal g_mem_write_journal = NULL;
+ void* g_mem_write_journal_user = NULL;
+-#if defined(_MSC_VER)
++#if defined(_WIN32)
+ __declspec(dllexport) void ppc_set_mem_write_journal(PPCMemWriteJournal fn, void* user) {
+ #else
+ __attribute__((visibility("default"))) void ppc_set_mem_write_journal(PPCMemWriteJournal fn, void* user) {
+@@ -114,7 +114,7 @@ void ppc_lazy_fp_set_enabled(bool enabled) {
+    turn guest recursion into host recursion, and the chunk headers declare this
+    extern so all ~180 chunk translation units share one counter -- as a static
+    in the header each would get its own and the guard would bound nothing.
+-   It lives here because the C backend compiles only chunks/*.c, so generated.c
++   It lives here because the C backend compiles only generated chunk C files, so generated.c
+    is not linked and cannot hold the definition. */
+ unsigned dolrecomp_call_depth = 0;
+ 
+@@ -141,6 +141,30 @@ bool ppc_host_call(CPUState* cpu, u32 address) {
+     return cpu->host_call ? cpu->host_call(cpu, address) : false;
+ }
+ 
++#ifndef PPC_HOST_CALL_NATIVE_REGION_QUERY
++#define PPC_HOST_CALL_NATIVE_REGION_QUERY 0xFFFFFFFCu
++#define PPC_NATIVE_REGION_QUERY_PENDING 0xFEu
++#define PPC_NATIVE_REGION_QUERY_HANDLED 0xFFu
++#endif
++
++bool ppc_native_region_available(CPUState* cpu, u32 start, u32 end) {
++    if (!cpu || !cpu->host_call)
++        return true;
++
++    u32 saved_addr = cpu->external_addr;
++    u32 saved_value = cpu->external_value;
++    u8 saved_rid = cpu->external_rid;
++    cpu->external_addr = start;
++    cpu->external_value = end;
++    cpu->external_rid = PPC_NATIVE_REGION_QUERY_PENDING;
++    bool blocked = cpu->host_call(cpu, PPC_HOST_CALL_NATIVE_REGION_QUERY);
++    bool handled = cpu->external_rid == PPC_NATIVE_REGION_QUERY_HANDLED;
++    cpu->external_addr = saved_addr;
++    cpu->external_value = saved_value;
++    cpu->external_rid = saved_rid;
++    return !handled || !blocked;
++}
++
+ void ppc_system_call_exception(CPUState* cpu, u32 cia) {
+     ppc_take_exception(cpu, PPC_EXC_SYSTEM_CALL, PPC_VECTOR_SYSTEM_CALL, cia + 4u, 0);
+ }
+diff --git a/Source/Core/Core/HW/Memmap.cpp b/Source/Core/Core/HW/Memmap.cpp
+index 581535d..def92d8 100644
+--- a/Source/Core/Core/HW/Memmap.cpp
++++ b/Source/Core/Core/HW/Memmap.cpp
+@@ -11,6 +11,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <memory>
+@@ -627,6 +629,14 @@ u8* MemoryManager::GetPointerForRange(u32 address, size_t size) const
+   if (span.size() < size)
+   {
+     // The start address is in a valid region, but the end address is beyond the end of that region.
++    if (std::getenv("MODERNGEKKO_ABORT_ON_OVERSIZED"))
++    {
++      const auto& ppc = m_system.GetPowerPC().GetPPCState();
++      std::fprintf(stderr, "[diag] Oversized GetPointerForRange size=0x%zx addr=0x%08x pc=0x%08x lr=0x%08x\n",
++                   size, address, ppc.pc, ppc.spr[8]);
++      std::fflush(stderr);
++      std::_Exit(99);
++    }
+     PanicAlertFmt("Oversized range in GetPointerForRange. {:x} bytes at {:#010x}", size, address);
+     return nullptr;
+   }
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+index 7b3d845..75a3098 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+@@ -12,6 +12,7 @@
+ #include "Core/HW/SystemTimers.h"
+ #include "Common/Logging/Log.h"
+ 
++#include <cstddef>
+ #include <cstdio>
+ 
+ namespace
+@@ -65,17 +66,11 @@ u64 StaticRecompCore::HookExternalRead(CPUState* cpu, u32 ea, u8 size)
+ void StaticRecompCore::HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 size)
+ {
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
+-  ea = core->TranslateRelAddress(ea);
+-  if (ea == 0)
+-    std::fprintf(stderr, "[zero-access] write size=%u guest_pc=%08x ppc_pc=%08x lr=%08x\n", size,
+-                 cpu->pc, core->m_system.GetPPCState().pc, cpu->lr);
+ 
+   // Gather-pipe fast path: stores to the write-gather pipe page at effective
+   // 0xCC008000 go straight to GPFifo, mirroring the MMU's masked-write
+-  // special case without an MMU round trip. Keying on the effective page is
+-  // the same shortcut Dolphin's JITs take (optimizeGatherPipe). GPFifo
+-  // maintains ppc_state.gather_pipe_ptr internally.
+-  if ((ea & 0xFFFFF000) == 0xCC008000u)
++  // special case without an MMU or REL-translation round trip.
++  if ((ea & 0xFFFFF000u) == 0xCC008000u)
+   {
+     if (core->m_lockstep_verifier->m_ls_journaling)
+       core->m_lockstep_verifier->m_journal.native_mmio.push_back({ea, static_cast<u32>(value), size});
+@@ -83,24 +78,33 @@ void StaticRecompCore::HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 si
+     switch (size)
+     {
+     case 1:
+-      gpfifo.Write8(static_cast<u8>(value));
++      gpfifo.FastWrite8(static_cast<u8>(value));
++      gpfifo.FastCheckGatherPipe();
+       return;
+     case 2:
+-      gpfifo.Write16(static_cast<u16>(value));
++      gpfifo.FastWrite16(static_cast<u16>(value));
++      gpfifo.FastCheckGatherPipe();
+       return;
+     case 4:
+-      gpfifo.Write32(static_cast<u32>(value));
++      gpfifo.FastWrite32(static_cast<u32>(value));
++      gpfifo.FastCheckGatherPipe();
+       return;
+     default:
+       for (u32 i = size * 8u; i > 0;)
+       {
+         i -= 8;
+-        gpfifo.Write8(static_cast<u8>(value >> i));
++        gpfifo.FastWrite8(static_cast<u8>(value >> i));
+       }
++      gpfifo.FastCheckGatherPipe();
+       return;
+     }
+   }
+ 
++  ea = core->TranslateRelAddress(ea);
++  if (ea == 0)
++    std::fprintf(stderr, "[zero-access] write size=%u guest_pc=%08x ppc_pc=%08x lr=%08x\n", size,
++                 cpu->pc, core->m_system.GetPPCState().pc, cpu->lr);
++
+   core->PropagateGuestMSR();
+   auto& mmu = core->m_system.GetMMU();
+   if (core->m_lockstep_verifier->m_ls_journaling &&
+@@ -164,6 +168,12 @@ void StaticRecompCore::HookExternalWrite32(CPUState* cpu, u32 ea, u32 value, u8
+ void* StaticRecompCore::HookExternalPointer(CPUState* cpu, u32 ea, u32 size)
+ {
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
++  static_assert(offsetof(PowerPC::PowerPCState, gather_pipe_base_ptr) ==
++                offsetof(PowerPC::PowerPCState, gather_pipe_ptr) + sizeof(u8*));
++  if (ea == 0xCC008000u && size == 32u && !core->m_lockstep_verifier->IsEnabled())
++  {
++    return &core->m_system.GetPPCState().gather_pipe_ptr;
++  }
+   auto& memory = core->m_system.GetMemory();
+   if (ea >= LOCKED_CACHE_BASE && size != 0 &&
+       (ea - LOCKED_CACHE_BASE) + size <= memory.GetL1CacheSize())
+@@ -328,9 +338,23 @@ void StaticRecompCore::HookSPRWrite(CPUState* cpu, u16 spr, u32 value, u32 cia)
+ void StaticRecompCore::HookCacheControl(CPUState* cpu, u8 operation, u32 ea, u32 cia)
+ {
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
++  auto& ppc = core->m_system.GetPPCState();
++  if (operation != PPC_CACHE_ICBI && !ppc.m_enable_dcache)
++  {
++    if (core->m_module_active && core->m_module && core->m_module->num_chunk_ranges > 0)
++    {
++      const u32 code_start = core->m_module->chunk_ranges[0].start;
++      const u32 code_end =
++          core->m_module->chunk_ranges[core->m_module->num_chunk_ranges - 1].end;
++      const u32 addr = core->m_has_rel_modules ? core->TranslateRelAddress(ea) : ea;
++      if (addr >= code_start && addr < code_end)
++        core->m_system.GetJitInterface().InvalidateICacheLine(addr);
++    }
++    return;
++  }
++
+   ea = core->TranslateRelAddress(ea);
+   core->PropagateGuestMSR();
+-  auto& ppc = core->m_system.GetPPCState();
+   auto& mmu = core->m_system.GetMMU();
+ 
+   if (operation == PPC_CACHE_ICBI)
+@@ -395,8 +419,14 @@ void StaticRecompCore::HookInstructionFallback(CPUState* cpu, u32 raw, u32 cia)
+       const u32 ea = (ra ? cpu->gpr[ra] : 0u) + cpu->gpr[rb];
+       if (xo == 982u)
+         ppc.iCache.Invalidate(system.GetMemory(), system.GetJitInterface(), ea);
+-      else
+-        system.GetJitInterface().InvalidateICacheLine(ea);
++      else if (core->m_module_active && core->m_module && core->m_module->num_chunk_ranges > 0)
++      {
++        const u32 code_start = core->m_module->chunk_ranges[0].start;
++        const u32 code_end =
++            core->m_module->chunk_ranges[core->m_module->num_chunk_ranges - 1].end;
++        if (ea >= code_start && ea < code_end)
++          system.GetJitInterface().InvalidateICacheLine(ea);
++      }
+       // These bypass SingleStepInner, so charge Dolphin's PPCTables cost
+       // here (icbi 4, dcbf/dcbst/dcbi 5); their emitted block cost is zero.
+       ppc.downcount -= (xo == 982u) ? 4 : 5;
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+index d91ec2d..7f89919 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -12,8 +12,11 @@
+ #include "Core/Config/ConfigManager.h"
+ #include "Core/HW/SystemTimers.h"
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
++#include <initializer_list>
+ #include <memory>
+ 
+ namespace
+@@ -64,12 +67,23 @@ void StaticRecompCore::Run()
+   m_guest.exram_size = memory.GetExRamSizeReal();
+   InitLookupTable(m_guest.ram_size, m_guest.exram_size);
+   const bool lockstep_enabled = m_lockstep_verifier->IsEnabled();
+-  const auto fast_dispatchable_at = [this](u32 address) {
++  u32 verified_pc_cache[4096] = {};
++  u64 verified_cache_reverify_epoch = m_reverify_events;
++  const auto fast_dispatchable_at = [&](u32 address) {
+     if (m_has_rel_modules || !m_forced_fallback_ranges.empty())
+       return FastDispatchableAt(address);
+     if (!m_module_active || m_chunk_lookup_table.empty())
+       return false;
+ 
++    if (verified_cache_reverify_epoch != m_reverify_events)
++    {
++      std::memset(verified_pc_cache, 0, sizeof(verified_pc_cache));
++      verified_cache_reverify_epoch = m_reverify_events;
++    }
++    const u32 cache_slot = (address >> 2) & 4095u;
++    if (address != 0 && verified_pc_cache[cache_slot] == address)
++      return true;
++
+     int lookup_index = -1;
+     if (address >= 0x80000000u && address < 0x80000000u + m_lookup_ram_size)
+     {
+@@ -82,7 +96,12 @@ void StaticRecompCore::Run()
+     if (lookup_index < 0 || lookup_index >= static_cast<int>(m_chunk_lookup_table.size()))
+       return false;
+     const int chunk = m_chunk_lookup_table[lookup_index];
+-    return chunk >= 0 && m_chunk_state[chunk] == CHUNK_VERIFIED;
++    if (chunk >= 0 && m_chunk_state[chunk] == CHUNK_VERIFIED)
++    {
++      verified_pc_cache[cache_slot] = address;
++      return true;
++    }
++    return false;
+   };
+ 
+   const std::string initial_game_id = SConfig::GetInstance().GetGameID();
+@@ -109,7 +128,107 @@ void StaticRecompCore::Run()
+                     static_cast<u32>(code[2]) << 8 | code[3];
+     return (raw & 0xFC0007FEu) == 0x7C000124u;
+   };
++  const auto is_sdk_idle_loop = [this](u32 pc) {
++    if ((pc & 3u) != 0 || pc < 0x80000000u ||
++        pc - 0x80000000u + 12u > m_guest.ram_size)
++      return false;
++    const u8* code = m_guest.ram + (pc - 0x80000000u);
++    const auto rd32 = [](const u8* p) -> u32 {
++      return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) |
++             (static_cast<u32>(p[2]) << 8) | static_cast<u32>(p[3]);
++    };
++    const u32 w0 = rd32(code);
++    if ((w0 >> 26) != 32u)  // lwz rD, d(rA)
++      return false;
++    const u32 rd = (w0 >> 21) & 31u;
++    const u32 w1 = rd32(code + 4);
++    if (w1 != (0x2C000000u | (rd << 16)))  // cmpwi cr0, rD, 0
++      return false;
++    const u32 w2 = rd32(code + 8);
++    return w2 == 0x4182FFF8u;  // beq cr0, -8 (back to pc)
++  };
+   m_module_active = m_module && (initial_game_id.empty() || initial_game_id == m_module->game_id);
++  u32 hle_os_disable = 0;
++  u32 hle_os_enable = 0;
++  u32 hle_os_restore = 0;
++  u32 hle_dc_range[8] = {};
++  u32 hle_dc_range_count = 0;
++  u32 code_min = 0;
++  u32 code_max = 0;
++  bool sdk_scanned = false;
++  const auto scan_sdk_hle = [&]() {
++    sdk_scanned = true;
++    if (!m_module || !m_module->chunk_ranges || m_module->num_chunk_ranges == 0 || !m_guest.ram)
++      return;
++    code_min = m_module->chunk_ranges[0].start;
++    code_max = m_module->chunk_ranges[m_module->num_chunk_ranges - 1].end;
++    const auto read_ram32 = [&](u32 pc, u32& out) -> bool {
++      if ((pc & 3u) != 0 || pc < 0x80000000u ||
++          pc - 0x80000000u + 4u > m_guest.ram_size)
++        return false;
++      const u8* p = m_guest.ram + (pc - 0x80000000u);
++      out = (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) |
++            (static_cast<u32>(p[2]) << 8) | static_cast<u32>(p[3]);
++      return true;
++    };
++    const auto match_words = [&](u32 pc, std::initializer_list<u32> words) -> bool {
++      u32 cur = pc;
++      for (u32 expected : words)
++      {
++        u32 w = 0;
++        if (!read_ram32(cur, w) || w != expected)
++          return false;
++        cur += 4u;
++      }
++      return true;
++    };
++    const u32 scan_start = std::max(code_min, 0x80000000u);
++    const u32 scan_end = std::min(code_max, 0x80000000u + m_guest.ram_size);
++    for (u32 pc = scan_start; pc + 48u <= scan_end; pc += 4u)
++    {
++      u32 w0 = 0;
++      if (!read_ram32(pc, w0))
++        continue;
++      if (w0 == 0x7c6000a6u)
++      {
++        if (hle_os_disable == 0 &&
++            match_words(pc, {0x7c6000a6u, 0x5464045eu, 0x7c800124u, 0x54638ffeu, 0x4e800020u}))
++          hle_os_disable = pc;
++        else if (hle_os_enable == 0 &&
++                 match_words(pc, {0x7c6000a6u, 0x60648000u, 0x7c800124u, 0x54638ffeu, 0x4e800020u}))
++          hle_os_enable = pc;
++      }
++      else if (w0 == 0x2c030000u && hle_os_restore == 0)
++      {
++        if (match_words(pc, {0x2c030000u, 0x7c8000a6u, 0x4182000cu, 0x60858000u, 0x48000008u,
++                             0x5485045eu, 0x7ca00124u, 0x54838ffeu, 0x4e800020u}))
++          hle_os_restore = pc;
++      }
++      else if (w0 == 0x28040000u && hle_dc_range_count < 8u)
++      {
++        if (match_words(pc, {0x28040000u, 0x4c810020u, 0x546506feu, 0x7c842a14u, 0x3884001fu,
++                             0x5484d97eu, 0x7c8903a6u}))
++        {
++          u32 op7 = 0, w8 = 0, w9 = 0, w10 = 0, w11 = 0;
++          if (read_ram32(pc + 28u, op7) &&
++              (op7 == 0x7c001bacu || op7 == 0x7c0018acu || op7 == 0x7c00186cu) &&
++              read_ram32(pc + 32u, w8) && w8 == 0x38630020u &&
++              read_ram32(pc + 36u, w9) && w9 == 0x4200fff8u &&
++              read_ram32(pc + 40u, w10) &&
++              (w10 == 0x4e800020u ||
++               (w10 == 0x44000002u && read_ram32(pc + 44u, w11) && w11 == 0x4e800020u)))
++          {
++            hle_dc_range[hle_dc_range_count++] = pc;
++          }
++        }
++      }
++    }
++    if (hle_os_disable || hle_os_enable || hle_os_restore || hle_dc_range_count)
++    {
++      std::fprintf(stderr, "[staticrecomp] sdk-hle: disable=%08x enable=%08x restore=%08x dc_range=%u\n",
++                   hle_os_disable, hle_os_enable, hle_os_restore, hle_dc_range_count);
++    }
++  };
+ 
+   if (!m_module_active && m_fallback_jit && !m_guest.host_call)
+   {
+@@ -130,8 +249,11 @@ void StaticRecompCore::Run()
+       if (m_module_active && DispatchableAt(ppc.pc) &&
+           !(m_guest.host_call && IsHostCallAddress(ppc.pc)))
+       {
++        if (!sdk_scanned)
++          scan_sdk_hle();
+         SyncIn();
+         ++m_bursts;
++        bool hle_ee_enabled = false;
+         do
+         {
+           if (dispatch_trace && (m_native_dispatches & 0xFFFFFu) == 0)
+@@ -151,13 +273,97 @@ void StaticRecompCore::Run()
+           if (m_collect_dispatch_samples && (m_native_dispatches & 4095u) == 0)
+             ++m_dispatch_samples[m_guest.pc];
+           const u32 runtime_dispatch_address = m_guest.pc;
+-          u32 linked_dispatch_address = runtime_dispatch_address;
+-          if (m_has_rel_modules)
+-            ResolveNativeAddress(runtime_dispatch_address, &linked_dispatch_address, nullptr);
+-          m_guest.pc = linked_dispatch_address;
+-          m_module->dispatch(&m_guest, linked_dispatch_address);
+-          if (m_has_rel_modules)
+-            m_guest.pc = TranslateRelAddress(m_guest.pc);
++          bool hle_hit = false;
++          if (!lockstep_enabled && !dispatch_trace && !m_guest.host_call && !m_has_rel_modules)
++          {
++            if (runtime_dispatch_address == hle_os_disable && hle_os_disable != 0)
++            {
++              const u32 old_msr = m_guest.msr;
++              const u32 new_msr = old_msr & ~0x8000u;
++              m_guest.msr = new_msr;
++              m_guest.gpr[3] = (old_msr >> 15) & 1u;
++              m_guest.gpr[4] = new_msr;
++              m_guest.pc = m_guest.lr & ~3u;
++              m_guest.downcount = -5;
++              hle_hit = true;
++            }
++            else if (runtime_dispatch_address == hle_os_enable && hle_os_enable != 0)
++            {
++              const u32 old_msr = m_guest.msr;
++              const u32 new_msr = old_msr | 0x8000u;
++              m_guest.msr = new_msr;
++              m_guest.gpr[3] = (old_msr >> 15) & 1u;
++              m_guest.gpr[4] = new_msr;
++              m_guest.pc = m_guest.lr & ~3u;
++              m_guest.downcount = -5;
++              if ((old_msr & 0x8000u) == 0 && (ppc.Exceptions & EXCEPTION_EXTERNAL_INT) != 0)
++                hle_ee_enabled = true;
++              hle_hit = true;
++            }
++            else if (runtime_dispatch_address == hle_os_restore && hle_os_restore != 0)
++            {
++              const u32 old_msr = m_guest.msr;
++              const u32 en = m_guest.gpr[3];
++              const u32 cr0 = (en == 0 ? 2u : (static_cast<s32>(en) < 0 ? 8u : 4u)) |
++                              ((m_guest.xer >> 31) & 1u);
++              m_guest.cr = (m_guest.cr & 0x0FFFFFFFu) | (cr0 << 28);
++              const u32 new_msr = en ? (old_msr | 0x8000u) : (old_msr & ~0x8000u);
++              m_guest.msr = new_msr;
++              m_guest.gpr[4] = old_msr;
++              m_guest.gpr[5] = new_msr;
++              m_guest.gpr[3] = (old_msr >> 15) & 1u;
++              m_guest.pc = m_guest.lr & ~3u;
++              m_guest.downcount = -8;
++              if (en != 0 && (old_msr & 0x8000u) == 0 &&
++                  (ppc.Exceptions & EXCEPTION_EXTERNAL_INT) != 0)
++                hle_ee_enabled = true;
++              hle_hit = true;
++            }
++            else if (!ppc.m_enable_dcache && hle_dc_range_count > 0)
++            {
++              for (u32 idx = 0; idx < hle_dc_range_count; ++idx)
++              {
++                if (runtime_dispatch_address == hle_dc_range[idx])
++                {
++                  const u32 addr = m_guest.gpr[3];
++                  const u32 len = m_guest.gpr[4];
++                  const u32 cr0 = (len == 0 ? 2u : 4u) | ((m_guest.xer >> 31) & 1u);
++                  m_guest.cr = (m_guest.cr & 0x0FFFFFFFu) | (cr0 << 28);
++                  u64 cost = 4;
++                  if (len != 0)
++                  {
++                    if (code_max > code_min && addr < code_max &&
++                        static_cast<u64>(addr) + len > code_min)
++                      OnICacheInvalidate(addr, len);
++                    const u32 r5 = addr & 31u;
++                    const u32 lines = (len + r5 + 31u) >> 5;
++                    m_guest.gpr[5] = r5;
++                    m_guest.gpr[4] = lines;
++                    m_guest.gpr[3] = addr + lines * 32u;
++                    m_guest.ctr = 0;
++                    cost = std::min<u64>(64, 8 + lines);
++                  }
++                  m_guest.pc = m_guest.lr & ~3u;
++                  m_guest.downcount = -static_cast<s64>(cost);
++                  hle_hit = true;
++                  break;
++                }
++              }
++            }
++          }
++          if (!hle_hit)
++          {
++            u32 linked_dispatch_address = runtime_dispatch_address;
++            if (m_has_rel_modules)
++              ResolveNativeAddress(runtime_dispatch_address, &linked_dispatch_address, nullptr);
++            m_guest.pc = linked_dispatch_address;
++            m_guest.cycle_budget = (m_idle_pc != 0 && linked_dispatch_address == m_idle_pc)
++                                       ? 64
++                                       : std::clamp<s64>(static_cast<s64>(ppc.downcount), 256, 8192);
++            m_module->dispatch(&m_guest, linked_dispatch_address);
++            if (m_has_rel_modules)
++              m_guest.pc = TranslateRelAddress(m_guest.pc);
++          }
+           ++m_native_dispatches;
+ 
+           if (do_ls)
+@@ -182,7 +388,15 @@ void StaticRecompCore::Run()
+           m_timebase_cycle_remainder = total_cycles % SystemTimers::TIMER_RATIO;
+ 
+           // Idle loop skipping for configured target loops (e.g. Wii Menu OSIdleThread)
+-          if (m_guest.pc == m_idle_pc && m_idle_pc != 0)
++          if (!hle_hit && m_idle_pc == 0 && runtime_dispatch_address == m_guest.pc &&
++              effective_charge >= 256 && (m_guest.msr & 0x8000u) != 0 &&
++              is_sdk_idle_loop(m_guest.pc))
++          {
++            m_idle_pc = m_guest.pc;
++            std::fprintf(stderr, "[staticrecomp] auto-detected idle loop pc=%08x\n", m_idle_pc);
++          }
++          if (!hle_hit && m_guest.pc == m_idle_pc && m_idle_pc != 0 &&
++              runtime_dispatch_address == m_idle_pc && (m_guest.msr & 0x8000u) != 0)
+           {
+             m_system.GetCoreTiming().Idle();
+           }
+@@ -198,8 +412,8 @@ void StaticRecompCore::Run()
+             m_guest.program_exception = 0;
+             ++m_native_exceptions;
+           }
+-          if ((ppc.Exceptions & SYNC_EXCEPTION_MASK) != 0)
+-            break;  // Hook-raised synchronous exception: deliver via Dolphin below.
++          if (hle_ee_enabled || (ppc.Exceptions & SYNC_EXCEPTION_MASK) != 0)
++            break;  // Hook/HLE-raised exception: deliver via Dolphin below.
+           if ((ppc.Exceptions & EXCEPTION_EXTERNAL_INT) != 0 &&
+               (m_guest.msr & 0x8000u) != 0 && after_mtmsr(m_guest.pc))
+             break;
+@@ -210,7 +424,7 @@ void StaticRecompCore::Run()
+         if ((ppc.Exceptions & SYNC_EXCEPTION_MASK) != 0)
+           power_pc.CheckExceptions();
+         else if ((ppc.Exceptions & EXCEPTION_EXTERNAL_INT) != 0 && ppc.msr.EE &&
+-                 after_mtmsr(ppc.pc))
++                 (hle_ee_enabled || after_mtmsr(ppc.pc)))
+           power_pc.CheckExternalExceptions();
+       }
+       else
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+index e8d0287..2681732 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+@@ -99,6 +99,7 @@ void StaticRecompCore::SyncOut()
+   ppc.downcount += static_cast<int>(m_guest.downcount);
+   m_guest.downcount = 0;
+ 
++  const u32 prev_fpscr = ppc.fpscr.Hex;
+   SetPPCStateFromGuestState(m_guest, ppc);
+   // Timebase is owned by Dolphin's CoreTiming; native code cannot write it.
+ 
+@@ -107,7 +108,8 @@ void StaticRecompCore::SyncOut()
+     ppc.msr.Hex = m_guest.msr;
+     power_pc.MSRUpdated();
+   }
+-  PowerPC::RoundingModeUpdated(ppc);
++  if (((prev_fpscr ^ ppc.fpscr.Hex) & 0x7u) != 0)
++    PowerPC::RoundingModeUpdated(ppc);
+ }
+ 
+ void StaticRecompCore::PropagateGuestMSR()
+diff --git a/module-template/gen_module_tables.py b/module-template/gen_module_tables.py
+index baeffe2..8c85e22 100644
+--- a/module-template/gen_module_tables.py
++++ b/module-template/gen_module_tables.py
+@@ -131,6 +131,31 @@ def main() -> int:
+         for a, b in chunk_ranges:
+             f.write(f"    0x{fnv1a64(read_range(a, b)):016X}u,\n")
+         f.write("};\n")
++        f.write("static const DolRecompFunction s_chunk_fns[] = {\n")
++        for a, _ in chunk_ranges:
++            f.write(f"    func_{a:08X},\n")
++        f.write("};\n")
++        if chunk_ranges:
++            page_shift = 8
++            base = chunk_ranges[0][0] & ~((1 << page_shift) - 1)
++            limit = chunk_ranges[-1][1]
++            page_count = ((limit - 1 - base) >> page_shift) + 1
++            if page_count <= 262144:
++                idx = 0
++                page_first = []
++                for page in range(page_count):
++                    page_start = base + (page << page_shift)
++                    while idx < len(chunk_ranges) and chunk_ranges[idx][1] <= page_start:
++                        idx += 1
++                    page_first.append(idx)
++                f.write("#define MODULE_FAST_DISPATCH_TABLE 1\n")
++                f.write(f"#define MODULE_LOOKUP_BASE 0x{base:08X}u\n")
++                f.write(f"#define MODULE_LOOKUP_PAGE_SHIFT {page_shift}u\n")
++                f.write(f"#define MODULE_LOOKUP_PAGES {page_count}u\n")
++                f.write("static const u32 s_chunk_page_first[MODULE_LOOKUP_PAGES] = {\n")
++                for first in page_first:
++                    f.write(f"    {first}u,\n")
++                f.write("};\n")
+     print(
+         f"module_tables.inc: {len(code_ranges)} code ranges, "
+         f"{len(smc_ranges)} smc ranges, {len(chunk_ranges)} chunk ranges (hashed)"
+diff --git a/module-template/module_export.c b/module-template/module_export.c
+index 04bce0b..a7340c6 100644
+--- a/module-template/module_export.c
++++ b/module-template/module_export.c
+@@ -62,11 +62,82 @@ static int host_has_x86_64_v3(void)
+ }
+ #endif
+ 
++#include "module_tables.inc"
++
++#if defined(MODULE_FAST_DISPATCH_TABLE) && !defined(DOLRECOMP_MODULE_HAVE_X86_64_V3)
++static inline DolRecompFunction fast_find_original(u32 address)
++{
++    if (address < MODULE_LOOKUP_BASE)
++        return NULL;
++    const u32 page = (address - MODULE_LOOKUP_BASE) >> MODULE_LOOKUP_PAGE_SHIFT;
++    if (page >= MODULE_LOOKUP_PAGES)
++        return NULL;
++    u32 i = s_chunk_page_first[page];
++    while (i < MODULE_CHUNK_RANGE_COUNT && s_chunk_ranges[i].end <= address)
++        ++i;
++    if (i >= MODULE_CHUNK_RANGE_COUNT || address < s_chunk_ranges[i].start)
++        return NULL;
++    if (((address - s_chunk_ranges[i].start) & 3u) != 0u)
++        return NULL;
++    return s_chunk_fns[i];
++}
++
++#define MODULE_DISPATCH_CACHE_SIZE 4096u
++static struct {
++    u32 pc;
++    DolRecompFunction fn;
++} s_dispatch_cache[MODULE_DISPATCH_CACHE_SIZE];
++
++static inline int fast_call_original(CPUState* ctx, u32 address)
++{
++    const u32 slot = (address >> 2) & (MODULE_DISPATCH_CACHE_SIZE - 1u);
++    DolRecompFunction fn = (s_dispatch_cache[slot].pc == address)
++                               ? s_dispatch_cache[slot].fn
++                               : NULL;
++    if (!fn)
++    {
++        fn = fast_find_original(address);
++        if (!fn)
++            return 0;
++        s_dispatch_cache[slot].pc = address;
++        s_dispatch_cache[slot].fn = fn;
++    }
++    ctx->pc = address;
++    fn(ctx);
++    return 1;
++}
++
++static inline int fast_dispatch(CPUState* ctx, u32 address)
++{
++    u32 alias;
++    ctx->pc = address;
++    if (dolrecomp_dispatch_replacement(ctx, address))
++        return 1;
++    if (ctx->host_call && ppc_host_call(ctx, address))
++        return 1;
++    if (fast_call_original(ctx, address))
++        return 1;
++    if (dolrecomp_physical_pc_alias(ctx, address, &alias))
++    {
++        ctx->pc = alias;
++        if (dolrecomp_dispatch_replacement(ctx, alias))
++            return 1;
++        if (ctx->host_call && ppc_host_call(ctx, alias))
++            return 1;
++        if (fast_call_original(ctx, alias))
++            return 1;
++    }
++    return 0;
++}
++#endif
++
+ static int selected_dispatch(CPUState* ctx, u32 address)
+ {
+ #if defined(DOLRECOMP_MODULE_HAVE_X86_64_V3)
+     if (host_has_x86_64_v3())
+         return dolrecomp_call__x86_64_v3(ctx, address);
++#elif defined(MODULE_FAST_DISPATCH_TABLE)
++    return fast_dispatch(ctx, address);
+ #endif
+     return dolrecomp_call(ctx, address);
+ }
+@@ -87,8 +158,6 @@ static void chassis_on_state_loaded(CPUState* ctx)
+     ppc_fpscr_updated(ctx);
+ }
+ 
+-#include "module_tables.inc"
+-
+ static const StaticRecompModuleDesc s_desc = {
+     STATICRECOMP_ABI_VERSION,
+     GXRUNTIME_CPU_ABI_VERSION,

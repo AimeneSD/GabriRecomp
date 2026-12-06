@@ -1,0 +1,30 @@
+iso/
+extracted/
+generated/
+build/
+build-*/
+cmake-build-*/
+extern/
+database/
+.cache/
+dolrecomp-output/
+OnePieceCruise2/
+
+# Game dumps & compiled binaries (never commit copyrighted/build artifacts)
+*.dol
+*.iso
+*.wbfs
+*.rvz
+*.gcm
+*.dll
+*.exe
+*.o
+*.obj
+*.lib
+*.pdb
+
+CMakeUserPresets.json
+
+# OS
+.DS_Store
+Thumbs.db

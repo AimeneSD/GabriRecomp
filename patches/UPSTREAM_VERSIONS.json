@@ -1,0 +1,29 @@
+{
+  "target_game": {
+    "title": "One Piece: Unlimited Cruise 2",
+    "region": "PAL",
+    "game_id": "RIUPAF"
+  },
+  "upstreams": {
+    "ModernGekko-Template": {
+      "url": "https://github.com/ExpansionPak/ModernGekko-Template.git",
+      "commit": "c2553a99584b2045dbe46a70e1570994dae8beef",
+      "patch": null
+    },
+    "DolRecomp": {
+      "url": "https://github.com/ExpansionPak/DolRecomp.git",
+      "commit": "02e27aca1c408cfcb2a4079a3a5b5ab3ae39d340",
+      "patch": "patches/dolrecomp.patch"
+    },
+    "ModernGekko": {
+      "url": "https://github.com/ExpansionPak/ModernGekko.git",
+      "commit": "edd460adad0e82b56909af1d793642c83b6d31c8",
+      "patch": "patches/moderngekko.patch"
+    },
+    "RecompCore": {
+      "url": "https://github.com/ExpansionPak/RecompCore.git",
+      "commit": "10f7ac4fe48f74485fbc161ebf4d67242e11e671",
+      "patch": "patches/recompcore.patch"
+    }
+  }
+}

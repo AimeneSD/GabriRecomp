@@ -1,0 +1,40 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index f9b5405..72db112 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -700,11 +700,13 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     recomp_source = StaticRecompModuleSource::Attached(
+         reinterpret_cast<const StaticRecompModuleDesc *>(
+             impl->config.module.descriptor));
+-  recomp_source.host_call = &ModManager::HostCall;
+-  recomp_source.host_call_contains = &ModManager::HostCallContains;
+-  recomp_source.host_call_range_contains =
+-      &ModManager::HostCallRangeContains;
+-  recomp_source.host_call_user = impl->mods.get();
++  if (impl->mods && !impl->mods->Empty()) {
++    recomp_source.host_call = &ModManager::HostCall;
++    recomp_source.host_call_contains = &ModManager::HostCallContains;
++    recomp_source.host_call_range_contains =
++        &ModManager::HostCallRangeContains;
++    recomp_source.host_call_user = impl->mods.get();
++  }
+   jit.SetStaticRecompModuleSource(std::move(recomp_source));
+ 
+   s_runtime_active = true;
+diff --git a/src/runtime/game.cpp b/src/runtime/game.cpp
+index 85860a5..6fe195e 100644
+--- a/src/runtime/game.cpp
++++ b/src/runtime/game.cpp
+@@ -143,10 +143,12 @@ GameInspectResult InspectGame(const std::filesystem::path& input_root)
+       return {{}, "can't hash files/_Main.rel"};
+     metadata.rel_sha256 = *rel_hash;
+   }
++#ifdef MODERNGEKKO_REQUIRED_ASSETS_SHA256
+   const auto assets_hash = HashDirectorySha256(root / "files");
+   if (!assets_hash)
+     return {{}, "can't hash the files directory"};
+   metadata.assets_sha256 = *assets_hash;
++#endif
+   return {std::move(metadata), {}};
+ }
+ }  // namespace moderngekko
