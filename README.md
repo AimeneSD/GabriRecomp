@@ -32,7 +32,6 @@ Local modifications are tracked as clean patches applied on top of the upstream 
 | [`patches/recompcore.patch`](patches/recompcore.patch) | `ExpansionPak/RecompCore` | 8 files (`GXRuntime`, `StaticRecompCore`, `Memmap`, module export tables) |
 | [`scripts/sync_patches.ps1`](scripts/sync_patches.ps1) | Local workspace | Re-exports all 3 patches from local upstream clones |
 | [`scripts/apply_patches.ps1`](scripts/apply_patches.ps1) | Local workspace | Applies all 3 patches onto upstream clones |
-
 | [`OnePieceUC2/`](OnePieceUC2/) | Local workspace | Launcher source, build script, handoff doc, `patches/DolRecomp.patch` + `patches/ModernGekko.patch` (Pass #20 + F1 overlay) |
 
 ---
