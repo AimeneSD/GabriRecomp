@@ -1,0 +1,688 @@
+﻿diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c0548a0..bbb568f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -241,6 +241,7 @@ target_link_libraries(moderngekko PUBLIC ModernGekko::ABI PRIVATE fmt::fmt)
+ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_sources(moderngekko PRIVATE
+         src/runtime/dolphin_runtime.cpp
++        src/runtime/overlay_menu.cpp
+         tools/automation_protocol.cpp
+         vendor/dolphin/Source/Core/DolphinNoGUI/Platform.cpp
+         vendor/dolphin/Source/Core/DolphinNoGUI/PlatformHeadless.cpp
+@@ -280,7 +281,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     else()
+         target_compile_definitions(moderngekko PRIVATE _M_GENERIC=1)
+     endif()
+-    target_link_libraries(moderngekko PRIVATE core uicommon)
++    target_link_libraries(moderngekko PRIVATE core uicommon imgui)
+     if(TARGET PkgConfig::X11)
+         target_sources(moderngekko PRIVATE
+             vendor/dolphin/Source/Core/DolphinNoGUI/PlatformX11.cpp)
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 0adc855..744449a 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -71,6 +71,7 @@ struct RuntimeConfig
+   bool fullscreen = false;
+   bool allow_interpreter = false;
+   bool show_fps_in_title = true;
++  std::optional<double> target_fps;
+   std::optional<std::string> window_title;
+   // Boot straight into a savestate instead of from the title screen.
+   std::optional<std::filesystem::path> load_state_path;
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index f9b5405..14f2f1f 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -8,6 +8,8 @@
+ #include "Core/Boot/BootManager.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
++#include "Core/Config/SYSCONFSettings.h"
++#include "Core/ConfigLoaders/BaseConfigLoader.h"
+ #include "Core/Core.h"
+ #include "Core/HW/GBACore.h"
+ #include "Core/HW/Memmap.h"
+@@ -22,11 +24,13 @@
+ #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/FrameDumper.h"
++#include "VideoCommon/OnScreenUI.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/VideoEvents.h"
+ #include "VideoCommon/VideoConfig.h"
+ #include "automation_protocol.hpp"
+ #include "dolphin_runtime_internal.hpp"
++#include "overlay_menu.hpp"
+ #include "moderngekko/cpu_state.h"
+ #include "moderngekko/mod_loader.hpp"
+ #include "moderngekko/module_loader.hpp"
+@@ -669,6 +673,16 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
+                   ShaderCompilationMode::AsynchronousUberShaders);
+   Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
++  Config::SetBase(Config::MAIN_FAST_DISC_SPEED, true);
++  const char *single_core = std::getenv("MODERNGEKKO_SINGLE_CORE");
++  Config::SetBase(Config::MAIN_CPU_THREAD,
++                  !(single_core && single_core[0] == '1'));
++  if (impl->config.target_fps && *impl->config.target_fps > 60.5)
++  {
++    const float vi_oc = static_cast<float>(*impl->config.target_fps / 60.0);
++    Config::SetCurrent(Config::MAIN_VI_OVERCLOCK_ENABLE, true);
++    Config::SetCurrent(Config::MAIN_VI_OVERCLOCK, vi_oc);
++  }
+   const std::vector<std::string> audio_backends =
+       AudioCommon::GetSoundBackends();
+   if (impl->config.headless) {
+@@ -700,21 +714,28 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     recomp_source = StaticRecompModuleSource::Attached(
+         reinterpret_cast<const StaticRecompModuleDesc *>(
+             impl->config.module.descriptor));
+-  recomp_source.host_call = &ModManager::HostCall;
+-  recomp_source.host_call_contains = &ModManager::HostCallContains;
+-  recomp_source.host_call_range_contains =
+-      &ModManager::HostCallRangeContains;
+-  recomp_source.host_call_user = impl->mods.get();
++  if (impl->mods && !impl->mods->Empty()) {
++    recomp_source.host_call = &ModManager::HostCall;
++    recomp_source.host_call_contains = &ModManager::HostCallContains;
++    recomp_source.host_call_range_contains =
++        &ModManager::HostCallRangeContains;
++    recomp_source.host_call_user = impl->mods.get();
++  }
+   jit.SetStaticRecompModuleSource(std::move(recomp_source));
+ 
+   s_runtime_active = true;
+   s_platform = impl->platform.get();
+   s_window_title = impl->title;
+   s_show_fps_in_title = impl->config.show_fps_in_title;
++  VideoCommon::OnScreenUI::SetOverlayCallback([platform = impl->platform.get()] {
++    moderngekko::DrawOverlayMenu(platform);
++  });
+   return {std::unique_ptr<Runtime>(new Runtime(std::move(impl))), {}};
+ }
+ 
+ Runtime::~Runtime() {
++  VideoCommon::OnScreenUI::SetOverlayVisible(false);
++  VideoCommon::OnScreenUI::SetOverlayCallback({});
+   RequestStop();
+   StopAutomation();
+   if (m_impl->booted) {
+@@ -821,6 +842,15 @@ RuntimeRunResult Runtime::Run() {
+   StopAutomation();
+   Core::Stop(Core::System::GetInstance());
+   Core::Shutdown(Core::System::GetInstance());
++  if (const auto pending_lang = ConsumePendingLanguage()) {
++    Config::DeleteKey(Config::LayerType::CurrentRun, Config::SYSCONF_LANGUAGE);
++    Config::SetBase(Config::SYSCONF_LANGUAGE, *pending_lang);
++    ConfigLoaders::SaveToSYSCONF(
++        Config::LayerType::Base, ConfigLoaders::SkipIfControlledByGuest::No,
++        [](const Config::Location &loc) {
++          return loc == Config::SYSCONF_LANGUAGE.GetLocation();
++        });
++  }
+   m_impl->booted = false;
+   m_impl->running = false;
+   return {};
+diff --git a/src/runtime/game.cpp b/src/runtime/game.cpp
+index 85860a5..6fe195e 100644
+--- a/src/runtime/game.cpp
++++ b/src/runtime/game.cpp
+@@ -143,10 +143,12 @@ GameInspectResult InspectGame(const std::filesystem::path& input_root)
+       return {{}, "can't hash files/_Main.rel"};
+     metadata.rel_sha256 = *rel_hash;
+   }
++#ifdef MODERNGEKKO_REQUIRED_ASSETS_SHA256
+   const auto assets_hash = HashDirectorySha256(root / "files");
+   if (!assets_hash)
+     return {{}, "can't hash the files directory"};
+   metadata.assets_sha256 = *assets_hash;
++#endif
+   return {std::move(metadata), {}};
+ }
+ }  // namespace moderngekko
+diff --git a/src/runtime/overlay_menu.cpp b/src/runtime/overlay_menu.cpp
+new file mode 100644
+index 0000000..589b06d
+--- /dev/null
++++ b/src/runtime/overlay_menu.cpp
+@@ -0,0 +1,447 @@
++#include "overlay_menu.hpp"
++
++#include "Common/CommonPaths.h"
++#include "Common/Config/Config.h"
++#include "Common/FileUtil.h"
++#include "Common/IniFile.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/Config/SYSCONFSettings.h"
++#include "Core/ConfigLoaders/BaseConfigLoader.h"
++#include "Core/Core.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/IOS/IOS.h"
++#include "Core/SavestateLayout.h"
++#include "Core/State.h"
++#include "Core/System.h"
++#include "Core/Wii/SysConf.h"
++#include "DolphinNoGUI/Platform.h"
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
++#include "VideoCommon/OnScreenUI.h"
++#include "VideoCommon/PerformanceMetrics.h"
++
++#include <imgui.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <ctime>
++#include <filesystem>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace moderngekko {
++namespace {
++
++std::atomic<bool> s_restart_requested{false};
++std::atomic<int> s_pending_language{-1};
++
++struct OverlayState {
++  bool initialized = false;
++  int selected_language = 3;
++  int selected_player = 0;
++  int selected_profile = 0;
++  int selected_device = 0;
++  std::string status_message;
++  std::mutex devices_mutex;
++  std::vector<std::string> devices;
++  bool devices_requested = false;
++};
++
++OverlayState &GetState() {
++  static OverlayState state;
++  return state;
++}
++
++void RefreshControllerDevicesAsync() {
++  Core::QueueHostJob([](Core::System &) {
++    g_controller_interface.RefreshDevices();
++    std::vector<std::string> list = g_controller_interface.GetAllDeviceStrings();
++    auto rank = [](const std::string &dev) -> int {
++      if (dev.starts_with("SDL/"))
++        return 0;
++      if (dev.starts_with("XInput/") || dev.starts_with("WGInput/"))
++        return 1;
++      if (dev.starts_with("DInput/") &&
++          dev.find("Keyboard Mouse") == std::string::npos)
++        return 2;
++      return 3;
++    };
++    std::stable_sort(list.begin(), list.end(),
++                     [&](const std::string &a, const std::string &b) {
++                       return rank(a) < rank(b);
++                     });
++    auto &state = GetState();
++    std::lock_guard lock(state.devices_mutex);
++    state.devices = std::move(list);
++  }, true);
++}
++
++void SaveStateNow() {
++  Core::QueueHostJob([](Core::System &system) {
++    const std::string directory = File::GetUserPath(D_STATESAVES_IDX);
++    File::CreateFullPath(directory);
++    const std::filesystem::path path =
++        StringToPath(directory) /
++        State::Layout::TimestampedName(std::time(nullptr), 0, State::Layout::MANUAL_PREFIX);
++    State::SaveAs(system, PathToString(path));
++  });
++}
++
++void ApplyWiimoteConfig(int player_index, const std::string &device, int profile) {
++  const std::string ini_path = File::GetUserPath(D_CONFIG_IDX) + "WiimoteNew.ini";
++  File::CreateFullPath(File::GetUserPath(D_CONFIG_IDX));
++  Common::IniFile ini;
++  ini.Load(ini_path);
++  const std::string section_name = "Wiimote" + std::to_string(player_index + 1);
++  ini.DeleteSection(section_name);
++
++  auto *sec = ini.GetOrCreateSection(section_name);
++  sec->Set("Source", 1);
++  const auto set_str = [sec](const std::string &key, const std::string &val) {
++    sec->Set(key, val);
++  };
++
++  if (profile == 1) {
++    // Clavier + Souris : profil par defaut Dolphin + Nunchuk (ZQSD / WASD + souris)
++    if (!device.empty())
++      set_str("Device", device);
++    set_str("Buttons/A", "`Click 0`");
++    set_str("Buttons/B", "`Click 1`");
++    set_str("Buttons/1", "`1`");
++    set_str("Buttons/2", "`2`");
++    set_str("Buttons/-", "Q");
++    set_str("Buttons/+", "E");
++    set_str("Buttons/Home", "RETURN");
++    set_str("D-Pad/Up", "UP");
++    set_str("D-Pad/Down", "DOWN");
++    set_str("D-Pad/Left", "LEFT");
++    set_str("D-Pad/Right", "RIGHT");
++    set_str("IR/Up", "`Cursor Y-`");
++    set_str("IR/Down", "`Cursor Y+`");
++    set_str("IR/Left", "`Cursor X-`");
++    set_str("IR/Right", "`Cursor X+`");
++    set_str("Shake/X", "`Click 2`");
++    set_str("Shake/Y", "`Click 2`");
++    set_str("Shake/Z", "`Click 2`");
++    set_str("Extension", "Nunchuk");
++    set_str("Nunchuk/Stick/Up", "W");
++    set_str("Nunchuk/Stick/Down", "S");
++    set_str("Nunchuk/Stick/Left", "A");
++    set_str("Nunchuk/Stick/Right", "D");
++    set_str("Nunchuk/Buttons/C", "LCONTROL");
++    set_str("Nunchuk/Buttons/Z", "LSHIFT");
++    set_str("Nunchuk/Shake/X", "`Click 2`");
++    set_str("Nunchuk/Shake/Y", "`Click 2`");
++    set_str("Nunchuk/Shake/Z", "`Click 2`");
++    sec->Set("Options/Sideways Wiimote", false);
++  } else if (profile == 2) {
++    // Manette - Wiimote horizontale
++    if (!device.empty())
++      set_str("Device", device);
++    set_str("Buttons/A", "`Shoulder L`");
++    set_str("Buttons/B", "`Shoulder R`");
++    set_str("Buttons/1", "`Button W`");
++    set_str("Buttons/2", "`Button S`");
++    set_str("Buttons/-", "Back");
++    set_str("Buttons/+", "Start");
++    set_str("Buttons/Home", "Guide");
++    set_str("D-Pad/Up", "`Pad N` | `Left Y+`");
++    set_str("D-Pad/Down", "`Pad S` | `Left Y-`");
++    set_str("D-Pad/Left", "`Pad W` | `Left X-`");
++    set_str("D-Pad/Right", "`Pad E` | `Left X+`");
++    set_str("Shake/X", "`Trigger L`");
++    set_str("Shake/Y", "`Trigger R`");
++    set_str("Shake/Z", "`Trigger L`");
++    set_str("Rumble/Motor", "`Motor L` | `Motor R`");
++    set_str("Extension", "None");
++    sec->Set("Options/Sideways Wiimote", true);
++  } else {
++    // Manette - Wiimote + Nunchuk (ideal pour One Piece UC2)
++    if (!device.empty())
++      set_str("Device", device);
++    set_str("Buttons/A", "`Button S`");
++    set_str("Buttons/B", "`Trigger R`");
++    set_str("Buttons/1", "`Button W`");
++    set_str("Buttons/2", "`Button E`");
++    set_str("Buttons/-", "Back");
++    set_str("Buttons/+", "Start");
++    set_str("Buttons/Home", "Guide");
++    set_str("D-Pad/Up", "`Pad N`");
++    set_str("D-Pad/Down", "`Pad S`");
++    set_str("D-Pad/Left", "`Pad W`");
++    set_str("D-Pad/Right", "`Pad E`");
++    set_str("IR/Up", "`Right Y+`");
++    set_str("IR/Down", "`Right Y-`");
++    set_str("IR/Left", "`Right X-`");
++    set_str("IR/Right", "`Right X+`");
++    set_str("Shake/X", "`Button N` | `Shoulder R`");
++    set_str("Shake/Y", "`Button N` | `Shoulder R`");
++    set_str("Shake/Z", "`Button N` | `Shoulder R`");
++    set_str("Rumble/Motor", "`Motor L` | `Motor R`");
++    set_str("Extension", "Nunchuk");
++    set_str("Nunchuk/Stick/Up", "`Left Y+`");
++    set_str("Nunchuk/Stick/Down", "`Left Y-`");
++    set_str("Nunchuk/Stick/Left", "`Left X-`");
++    set_str("Nunchuk/Stick/Right", "`Left X+`");
++    set_str("Nunchuk/Buttons/C", "`Shoulder L`");
++    set_str("Nunchuk/Buttons/Z", "`Trigger L`");
++    set_str("Nunchuk/Shake/X", "`Thumb L`");
++    set_str("Nunchuk/Shake/Y", "`Thumb L`");
++    set_str("Nunchuk/Shake/Z", "`Thumb L`");
++    sec->Set("Options/Sideways Wiimote", false);
++  }
++
++  ini.Save(ini_path);
++  Core::QueueHostJob([](Core::System &) { Wiimote::LoadConfig(); }, true);
++}
++
++void SaveLanguageNow(u32 lang) {
++  s_pending_language.store(static_cast<int>(lang), std::memory_order_relaxed);
++  Config::DeleteKey(Config::LayerType::CurrentRun, Config::SYSCONF_LANGUAGE);
++  Config::SetBase(Config::SYSCONF_LANGUAGE, lang);
++  Config::Save();
++  Core::QueueHostJob(
++      [lang](Core::System &sys) {
++        if (auto *ios = sys.GetIOS(); ios && ios->GetFS()) {
++          SysConf sysconf{ios->GetFS()};
++          sysconf.SetData<u8>("IPL.LNG", SysConf::Entry::Type::Byte,
++                              static_cast<u8>(lang));
++          sysconf.Save();
++        } else {
++          ConfigLoaders::SaveToSYSCONF(
++              Config::LayerType::Base,
++              ConfigLoaders::SkipIfControlledByGuest::No,
++              [](const Config::Location &loc) {
++                return loc == Config::SYSCONF_LANGUAGE.GetLocation();
++              });
++        }
++        const std::string backup_sysconf =
++            File::GetUserPath(D_BACKUP_IDX) + "SYSCONF";
++        if (File::Exists(backup_sysconf)) {
++          const std::string live_sysconf =
++              File::GetUserPath(D_WIIROOT_IDX) + "/shared2/sys/SYSCONF";
++          File::CopyRegularFile(live_sysconf, backup_sysconf);
++        }
++      },
++      true);
++}
++
++}  // namespace
++
++bool ConsumeRestartRequested() {
++  return s_restart_requested.exchange(false, std::memory_order_relaxed);
++}
++
++std::optional<unsigned int> ConsumePendingLanguage() {
++  const int value = s_pending_language.exchange(-1, std::memory_order_relaxed);
++  if (value < 0)
++    return std::nullopt;
++  return static_cast<unsigned int>(value);
++}
++
++void DrawOverlayMenu(Platform *platform) {
++  auto &state = GetState();
++  if (!state.initialized) {
++    const u32 lang = Config::Get(Config::SYSCONF_LANGUAGE);
++    state.selected_language = lang <= 6 ? static_cast<int>(lang) : 1;
++    state.initialized = true;
++  }
++  if (!state.devices_requested) {
++    state.devices_requested = true;
++    RefreshControllerDevicesAsync();
++  }
++
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  ImGui::SetNextWindowSize(ImVec2(560.0f, 470.0f), ImGuiCond_FirstUseEver);
++  ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
++                          ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
++
++  bool open = true;
++  if (!ImGui::Begin("ModernGekko - Parametres (F1)", &open, ImGuiWindowFlags_NoCollapse)) {
++    ImGui::End();
++    if (!open)
++      VideoCommon::OnScreenUI::SetOverlayVisible(false);
++    return;
++  }
++  if (!open) {
++    VideoCommon::OnScreenUI::SetOverlayVisible(false);
++    ImGui::End();
++    return;
++  }
++
++  if (ImGui::BeginTabBar("OverlayTabs")) {
++    if (ImGui::BeginTabItem("Langue & Jeu")) {
++      static constexpr std::array<const char *, 7> kLanguages = {
++          "Japonais (0)", "Anglais (1)",  "Allemand (2)",   "Francais (3)",
++          "Espagnol (4)", "Italien (5)",  "Neerlandais (6)"};
++      ImGui::TextUnformatted("Langue systeme Wii (SYSCONF):");
++      ImGui::SetNextItemWidth(-1.0f);
++      ImGui::Combo("##WiiLanguage", &state.selected_language, kLanguages.data(),
++                   static_cast<int>(kLanguages.size()));
++
++      if (ImGui::Button("Appliquer et sauvegarder la langue")) {
++        SaveLanguageNow(static_cast<u32>(state.selected_language));
++        state.status_message =
++            "Langue sauvegardee. Clique sur 'Redemarrer le jeu' pour l'appliquer.";
++      }
++      ImGui::SameLine();
++      if (ImGui::Button("Redemarrer le jeu")) {
++        SaveLanguageNow(static_cast<u32>(state.selected_language));
++        s_restart_requested.store(true, std::memory_order_relaxed);
++        VideoCommon::OnScreenUI::SetOverlayVisible(false);
++        if (platform)
++          platform->RequestShutdown();
++      }
++
++      ImGui::Spacing();
++      ImGui::Separator();
++      ImGui::Spacing();
++
++      auto &system = Core::System::GetInstance();
++      const bool paused = Core::GetState(system) == Core::State::Paused;
++      if (ImGui::Button(paused ? "Reprendre le jeu" : "Mettre en pause")) {
++        const Core::State next = paused ? Core::State::Running : Core::State::Paused;
++        Core::QueueHostJob([next](Core::System &sys) { Core::SetState(sys, next); });
++      }
++      ImGui::SameLine();
++      if (ImGui::Button("Sauvegarder etat (F5)")) {
++        SaveStateNow();
++        state.status_message = "Sauvegarde d'etat demandee.";
++      }
++
++      ImGui::Spacing();
++      ImGui::Separator();
++      ImGui::TextDisabled("Raccourcis clavier :");
++      ImGui::BulletText("F1 : Ouvrir / fermer ce menu");
++      ImGui::BulletText("F5 : Sauvegarde rapide (Save State)");
++      ImGui::BulletText("F11 ou Alt+Entree : Basculer plein ecran");
++      ImGui::BulletText("Espace (maintenir) : Avance rapide 2x");
++      ImGui::BulletText("Echap : Fermer le menu / quitter plein ecran / fermer");
++
++      ImGui::EndTabItem();
++    }
++
++    if (ImGui::BeginTabItem("Affichage & Audio")) {
++      int mode = platform ? platform->GetWindowMode() : 0;
++      static constexpr std::array<const char *, 3> kWindowModes = {
++          "Fenetre", "Plein ecran", "Fenetre sans bordure"};
++      ImGui::TextUnformatted("Mode d'affichage de la fenetre :");
++      ImGui::SetNextItemWidth(-1.0f);
++      if (ImGui::Combo("##WindowMode", &mode, kWindowModes.data(),
++                       static_cast<int>(kWindowModes.size())) &&
++          platform) {
++        platform->RequestWindowMode(mode);
++      }
++
++      ImGui::Spacing();
++      int efb_scale = Config::Get(Config::GFX_EFB_SCALE);
++      static constexpr std::array<const char *, 5> kResolutions = {
++          "Auto (0)", "1x - 480p (1)", "2x - 720p (2)", "3x - 1080p (3)", "4x - 1440p (4)"};
++      int res_idx = std::clamp(efb_scale, 0, 4);
++      ImGui::TextUnformatted("Resolution interne :");
++      ImGui::SetNextItemWidth(-1.0f);
++      if (ImGui::Combo("##InternalRes", &res_idx, kResolutions.data(),
++                       static_cast<int>(kResolutions.size()))) {
++        Config::SetCurrent(Config::GFX_EFB_SCALE, res_idx);
++      }
++
++      ImGui::Spacing();
++      ImGui::Separator();
++      ImGui::Spacing();
++
++      bool muted = Config::Get(Config::MAIN_AUDIO_MUTED);
++      if (ImGui::Checkbox("Couper le son (Muet)", &muted))
++        Config::SetCurrent(Config::MAIN_AUDIO_MUTED, muted);
++
++      int volume = Config::Get(Config::MAIN_AUDIO_VOLUME);
++      ImGui::SetNextItemWidth(-1.0f);
++      if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%"))
++        Config::SetCurrent(Config::MAIN_AUDIO_VOLUME, volume);
++
++      ImGui::Spacing();
++      const double fps = Core::System::GetInstance().GetPerfMetrics().GetFPS();
++      ImGui::Text("FPS actuels : %.1f FPS", fps);
++
++      ImGui::EndTabItem();
++    }
++
++    if (ImGui::BeginTabItem("Manettes")) {
++      if (ImGui::Button("Rafraichir les manettes")) {
++        RefreshControllerDevicesAsync();
++        state.status_message = "Liste des peripheriques rafraichie.";
++      }
++
++      static constexpr std::array<const char *, 4> kPlayers = {
++          "Joueur 1 (Wiimote 1)", "Joueur 2 (Wiimote 2)", "Joueur 3 (Wiimote 3)",
++          "Joueur 4 (Wiimote 4)"};
++      ImGui::SetNextItemWidth(-1.0f);
++      ImGui::Combo("Port##Player", &state.selected_player, kPlayers.data(),
++                   static_cast<int>(kPlayers.size()));
++
++      std::vector<std::string> devices_copy;
++      {
++        std::lock_guard lock(state.devices_mutex);
++        devices_copy = state.devices;
++      }
++      if (devices_copy.empty())
++        devices_copy.push_back("(aucun peripherique detecte)");
++
++      if (state.selected_device >= static_cast<int>(devices_copy.size()))
++        state.selected_device = 0;
++
++      std::vector<const char *> device_ptrs;
++      device_ptrs.reserve(devices_copy.size());
++      for (const auto &d : devices_copy)
++        device_ptrs.push_back(d.c_str());
++
++      ImGui::SetNextItemWidth(-1.0f);
++      ImGui::Combo("Peripherique##Device", &state.selected_device, device_ptrs.data(),
++                   static_cast<int>(device_ptrs.size()));
++
++      static constexpr std::array<const char *, 3> kProfiles = {
++          "Manette : Wiimote + Nunchuk (One Piece UC2)",
++          "Clavier + Souris : Wiimote + Nunchuk",
++          "Manette : Wiimote horizontale"};
++      ImGui::SetNextItemWidth(-1.0f);
++      ImGui::Combo("Profil##CtrlProfile", &state.selected_profile, kProfiles.data(),
++                   static_cast<int>(kProfiles.size()));
++
++      if (ImGui::Button("Appliquer la manette a chaud")) {
++        const std::string chosen =
++            (devices_copy[state.selected_device].starts_with("("))
++                ? std::string{}
++                : devices_copy[state.selected_device];
++        ApplyWiimoteConfig(state.selected_player, chosen, state.selected_profile);
++        state.status_message = "Config Wiimote" +
++                               std::to_string(state.selected_player + 1) +
++                               " appliquee et sauvegardee !";
++      }
++
++      ImGui::Spacing();
++      ImGui::Separator();
++      ImGui::TextDisabled("Touches Clavier/Souris par defaut (Wiimote + Nunchuk) :");
++      ImGui::BulletText("Stick Nunchuk : W / A / S / D (Z / Q / S / D sur AZERTY)");
++      ImGui::BulletText("C / Z (Nunchuk) : Ctrl Gauche / Maj Gauche");
++      ImGui::BulletText("A / B / Secouer : Clic Gauche / Clic Droit / Clic Molette");
++      ImGui::BulletText("Pointeur IR : Souris | Croix dir. : Fleches");
++      ImGui::BulletText("1 / 2 / - / + / Home : 1 / 2 / Q / E / Entree");
++
++      ImGui::EndTabItem();
++    }
++
++    ImGui::EndTabBar();
++  }
++
++  if (!state.status_message.empty()) {
++    ImGui::Spacing();
++    ImGui::Separator();
++    ImGui::TextColored(ImVec4(0.4f, 0.95f, 0.5f, 1.0f), "%s", state.status_message.c_str());
++  }
++
++  ImGui::End();
++}
++
++}  // namespace moderngekko
+diff --git a/src/runtime/overlay_menu.hpp b/src/runtime/overlay_menu.hpp
+new file mode 100644
+index 0000000..12912cb
+--- /dev/null
++++ b/src/runtime/overlay_menu.hpp
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include <optional>
++
++class Platform;
++
++namespace moderngekko {
++void DrawOverlayMenu(Platform *platform);
++bool ConsumeRestartRequested();
++std::optional<unsigned int> ConsumePendingLanguage();
++}  // namespace moderngekko
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index d6b3569..f224558 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -4,11 +4,13 @@
+ #include "moderngekko/game.hpp"
+ #include "moderngekko/runtime.hpp"
+ #include "netplay_session.hpp"
++#include "../src/runtime/overlay_menu.hpp"
+ 
+ #include "Common/StringUtil.h"
+ 
+ #include <charconv>
+ #include <chrono>
++#include <cmath>
+ #include <csignal>
+ #include <cstdlib>
+ #include <exception>
+@@ -46,7 +48,7 @@ void Usage() {
+                " [--game <extracted-root>] [--module <path>]\n"
+                "       [--user-dir <path>] [--title <text>] [--load-state <path>]\n"
+                "       [--graphics <backend>] [--audio <backend>]\n"
+-               "       [--mods <directory>] [--no-mods]\n"
++               "       [--fps <hz>] [--mods <directory>] [--no-mods]\n"
+                "       [--wayland] [-X11] [--headless] [--allow-interpreter]\n"
+                "       [--netplay-host | --netplay-join <host>] "
+                "[--netplay-port <port>]\n"
+@@ -181,7 +183,17 @@ int RunMain(int argc, char **argv) {
+       config.graphics.backend = value("--graphics");
+     else if (arg == "--audio")
+       config.audio.backend = value("--audio");
+-    else if (arg == "--mods")
++    else if (arg == "--fps") {
++      const char *fps_str = value("--fps");
++      char *end_ptr = nullptr;
++      const double hz = std::strtod(fps_str, &end_ptr);
++      if (end_ptr == fps_str || *end_ptr != '\0' || !std::isfinite(hz) ||
++          hz < 30.0 || hz > 360.0) {
++        std::cerr << "--fps must be a finite number between 30 and 360\n";
++        return 2;
++      }
++      config.target_fps = hz;
++    } else if (arg == "--mods")
+       config.mod_directories.emplace_back(value("--mods"));
+     else if (arg == "--no-mods")
+       use_default_mods = false;
+@@ -460,7 +472,26 @@ int main(int argc, char **argv) {
+ #if defined(_WIN32)
+     PinProcessToLargestCache();
+ #endif
+-    return RunMain(argc, argv);
++    const int rc = RunMain(argc, argv);
++#if defined(_WIN32)
++    if (moderngekko::ConsumeRestartRequested()) {
++      const wchar_t *raw_cmd = GetCommandLineW();
++      std::wstring cmd_str = raw_cmd ? raw_cmd : L"";
++      std::vector<wchar_t> cmd_buf(cmd_str.begin(), cmd_str.end());
++      cmd_buf.push_back(L'\0');
++
++      STARTUPINFOW si{};
++      si.cb = sizeof(si);
++      PROCESS_INFORMATION pi{};
++      const DWORD creation_flags = GetConsoleWindow() ? 0 : CREATE_NO_WINDOW;
++      if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
++                         creation_flags, nullptr, nullptr, &si, &pi)) {
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++      }
++    }
++#endif
++    return rc;
+   } catch (const std::exception &error) {
+     std::cerr << "fatal error: " << error.what() << '\n';
+   } catch (...) {
