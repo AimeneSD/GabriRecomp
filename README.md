@@ -13,8 +13,11 @@ Native PC static recompilation of **One Piece: Unlimited Cruise 2** (Wii PAL —
 
 - **Target game:** *One Piece: Unlimited Cruise 2* (`RIUPAF`, Wii PAL)
 - **Rendering:** Working 3D Vulkan backend (`fallback=0`, `smc_failed=0`)
-- **Performance:** Improved from ~1 FPS to **40+ FPS** on the live 3D title screen (LLVM `DolRecomp` emitter passes, `ModernGekko` runtime, and `RecompCore` memory/pipeline optimizations)
-- **Goal:** Reach a stable 50–60 FPS and package a simple Windows `.exe` launcher for end users.
+- **Performance:** ~100 FPS on the heavy 3D scene and 143.9 FPS elsewhere with `--fps 144` (Pass #20); 60 FPS is the default in the launcher
+- **Launcher:** `OnePieceUC2.exe` (see [`OnePieceUC2/`](OnePieceUC2/)) - double-click to play, build with `OnePieceUC2/build_onepiece_exe.ps1` (`-SkipRuntimeBuild`, `-Standalone`)
+- **In-game overlay (F1):** language, display mode (windowed/fullscreen/borderless), audio, controllers (SDL3: Switch Pro / Joy-Con), `Redemarrer le jeu` button
+- **Known issues:** `Load State` may report an error in some cases; controller/keyboard fix after the overlay profile bug is untested in-game
+- **Goal:** Stable 120-144 FPS at 1.0x speed
 
 ---
 
@@ -29,6 +32,8 @@ Local modifications are tracked as clean patches applied on top of the upstream 
 | [`patches/recompcore.patch`](patches/recompcore.patch) | `ExpansionPak/RecompCore` | 8 files (`GXRuntime`, `StaticRecompCore`, `Memmap`, module export tables) |
 | [`scripts/sync_patches.ps1`](scripts/sync_patches.ps1) | Local workspace | Re-exports all 3 patches from local upstream clones |
 | [`scripts/apply_patches.ps1`](scripts/apply_patches.ps1) | Local workspace | Applies all 3 patches onto upstream clones |
+
+| [`OnePieceUC2/`](OnePieceUC2/) | Local workspace | Launcher source, build script, handoff doc, `patches/DolRecomp.patch` + `patches/ModernGekko.patch` (Pass #20 + F1 overlay) |
 
 ---
 
